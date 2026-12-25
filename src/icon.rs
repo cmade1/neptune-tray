@@ -14,7 +14,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, GetSystemMetrics, HICON, ICONINFO, SM_CXSMICON, SM_CYSMICON,
 };
 
-use crate::state::{IconSpec, IconTone};
+use crate::protocol::{ChargeState, HeadsetStatus};
+use crate::state::{IconSpec, IconTone, battery_bar_count};
 
 pub struct OwnedIcon(pub HICON);
 
@@ -304,6 +305,317 @@ fn draw_smooth_bolt(
             }
         }
     }
+}
+
+fn blend_over(dst: u32, r: u8, g: u8, b: u8, a: u8) -> u32 {
+    if a == 0 {
+        return dst;
+    }
+    let sa = u32::from(a);
+    let sr = (u32::from(r) * sa + 127) / 255;
+    let sg = (u32::from(g) * sa + 127) / 255;
+    let sb = (u32::from(b) * sa + 127) / 255;
+
+    let inv = 255 - sa;
+    let da = (dst >> 24) & 0xFF;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+
+    let oa = (sa + (da * inv + 127) / 255).min(255);
+    let or = (sr + (dr * inv + 127) / 255).min(255);
+    let og = (sg + (dg * inv + 127) / 255).min(255);
+    let ob = (sb + (db * inv + 127) / 255).min(255);
+
+    (oa << 24) | (or << 16) | (og << 8) | ob
+}
+
+fn sd_rounded_box(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> f32 {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5 - radius).max(0.0);
+    let hy = ((y1 - y0) * 0.5 - radius).max(0.0);
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+}
+
+pub fn render_widget_bgra(
+    status: &HeadsetStatus,
+    width: usize,
+    height: usize,
+    light_taskbar: bool,
+    hovered: bool,
+) -> Result<Vec<u32>, u32> {
+    let scale = (height as f32 / 32.0).max(0.75);
+    let mut pixels = vec![0u32; width * height];
+
+    // Optional Windows 11 subtle hover pill behind the widget
+    if hovered {
+        let (hr, hg, hb, ha) = if light_taskbar {
+            (0x00u8, 0x00, 0x00, 18u8)
+        } else {
+            (0xFFu8, 0xFF, 0xFF, 22u8)
+        };
+        let pad_x = 1.0 * scale;
+        let pad_y = 2.0 * scale;
+        let rad = 5.0 * scale;
+        for y in 0..height {
+            let py = y as f32 + 0.5;
+            for x in 0..width {
+                let px = x as f32 + 0.5;
+                let d = sd_rounded_box(
+                    px,
+                    py,
+                    pad_x,
+                    pad_y,
+                    width as f32 - pad_x,
+                    height as f32 - pad_y,
+                    rad,
+                );
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let a = (cov * f32::from(ha)).round() as u8;
+                    pixels[y * width + x] = blend_over(pixels[y * width + x], hr, hg, hb, a);
+                }
+            }
+        }
+    }
+
+    let (level_opt, charging) = match status {
+        HeadsetStatus::Connected(r) => (
+            Some(r.level),
+            matches!(r.state, ChargeState::Charging | ChargeState::Full),
+        ),
+        HeadsetStatus::Offline(_) | HeadsetStatus::Disconnected => (None, false),
+    };
+    let offline = level_opt.is_none();
+
+    let (ir, ig, ib, ia) = if offline {
+        if light_taskbar {
+            (0x6E, 0x76, 0x80, 195u8)
+        } else {
+            (0x96, 0x9C, 0xA6, 200u8)
+        }
+    } else if light_taskbar {
+        (0x1F, 0x23, 0x28, 255u8)
+    } else {
+        (0xE4, 0xE8, 0xEE, 255u8)
+    };
+
+    let (tr, tg, tb) = if offline {
+        (ir, ig, ib)
+    } else if light_taskbar {
+        (0x1F, 0x23, 0x28)
+    } else {
+        (0xF0, 0xF2, 0xF6)
+    };
+
+    // Battery body geometry matching ATK Web Hub (22x13 body + 2.2x5 positive nub)
+    let bx = 7.0 * scale;
+    let bw = 22.0 * scale;
+    let bh = 13.0 * scale;
+    let by = (height as f32 - bh) * 0.5;
+    let half_stroke = 0.8 * scale;
+    let rad = 2.2 * scale;
+
+    let nub_w = 2.2 * scale;
+    let nub_h = 5.0 * scale;
+    let nub_x = bx + bw + 0.5 * scale;
+    let nub_y = (height as f32 - nub_h) * 0.5;
+
+    let gap_x0 = bx + bw * 0.30;
+    let gap_x1 = bx + bw * 0.70;
+
+    for y in 0..height {
+        let py = y as f32 + 0.5;
+        for x in 0..width {
+            let px = x as f32 + 0.5;
+
+            // Positive battery nub on right
+            let d_nub = sd_rounded_box(px, py, nub_x, nub_y, nub_x + nub_w, nub_y + nub_h, 0.9 * scale);
+            let cov_nub = (0.5 - d_nub).clamp(0.0, 1.0);
+            if cov_nub > 0.0 {
+                let a = (cov_nub * f32::from(ia)).round() as u8;
+                pixels[y * width + x] = blend_over(pixels[y * width + x], ir, ig, ib, a);
+            }
+
+            // Battery outline (split `[` and `]` brackets when charging, full box otherwise)
+            let d_box = sd_rounded_box(px, py, bx, by, bx + bw, by + bh, rad);
+            let mut cov_outline = (half_stroke + 0.5 - d_box.abs()).clamp(0.0, 1.0);
+            if charging && cov_outline > 0.0 {
+                let left_mask = (gap_x0 - px + 0.5).clamp(0.0, 1.0);
+                let right_mask = (px - gap_x1 + 0.5).clamp(0.0, 1.0);
+                cov_outline *= left_mask.max(right_mask);
+            }
+            if cov_outline > 0.0 {
+                let a = (cov_outline * f32::from(ia)).round() as u8;
+                pixels[y * width + x] = blend_over(pixels[y * width + x], ir, ig, ib, a);
+            }
+        }
+    }
+
+    if charging {
+        // Supersampled bright orange lightning bolt + subtle warm orange glow (ATK Hub image 2)
+        let cx = bx + bw * 0.50;
+        let cy = by + bh * 0.50;
+        let boltw = bw * 0.44;
+        let bolth = bh * 1.18;
+        let poly = [
+            (cx + boltw * 0.14, cy - bolth * 0.50),
+            (cx - boltw * 0.46, cy + bolth * 0.06),
+            (cx + boltw * 0.02, cy + bolth * 0.06),
+            (cx - boltw * 0.14, cy + bolth * 0.50),
+            (cx + boltw * 0.46, cy - bolth * 0.06),
+            (cx - boltw * 0.02, cy - bolth * 0.06),
+        ];
+
+        const SS: usize = 4;
+        let mut bolt_alpha = vec![0u8; width * height];
+        let x0 = ((cx - boltw).floor() as isize).max(0) as usize;
+        let y0 = ((cy - bolth).floor() as isize).max(0) as usize;
+        let x1 = ((cx + boltw).ceil() as usize).min(width);
+        let y1 = ((cy + bolth).ceil() as usize).min(height);
+
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let mut hits = 0u32;
+                for sy in 0..SS {
+                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                    for sx in 0..SS {
+                        let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                        if point_in_polygon(px, py, &poly) {
+                            hits += 1;
+                        }
+                    }
+                }
+                bolt_alpha[y * width + x] = ((hits * 255 + 8) / 16).min(255) as u8;
+            }
+        }
+
+        // Soft warm orange glow (5x5 weighted blur of bolt mask)
+        let gx0 = x0.saturating_sub(3);
+        let gy0 = y0.saturating_sub(3);
+        let gx1 = (x1 + 3).min(width);
+        let gy1 = (y1 + 3).min(height);
+        for y in gy0..gy1 {
+            for x in gx0..gx1 {
+                let mut sum = 0u32;
+                let mut weight_sum = 0u32;
+                for dy in -2isize..=2 {
+                    let ny = y as isize + dy;
+                    if ny < 0 || ny >= height as isize {
+                        continue;
+                    }
+                    for dx in -2isize..=2 {
+                        let nx = x as isize + dx;
+                        if nx < 0 || nx >= width as isize {
+                            continue;
+                        }
+                        let w = (5 - (dx.abs() + dy.abs()).min(4)) as u32;
+                        sum += u32::from(bolt_alpha[ny as usize * width + nx as usize]) * w;
+                        weight_sum += w;
+                    }
+                }
+                if let Some(avg) = sum.checked_div(weight_sum) {
+                    let glow_a = (avg * 95 / 255) as u8;
+                    if glow_a > 0 {
+                        pixels[y * width + x] =
+                            blend_over(pixels[y * width + x], 0xFF, 0x6A, 0x0C, glow_a);
+                    }
+                }
+            }
+        }
+
+        // Crisp orange bolt core on top
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let a = bolt_alpha[y * width + x];
+                if a > 0 {
+                    pixels[y * width + x] =
+                        blend_over(pixels[y * width + x], 0xFF, 0x74, 0x10, a);
+                }
+            }
+        }
+    } else if let Some(level) = level_opt {
+        // 1..=5 vertical rounded battery bars inside body (ATK Hub image 1)
+        let bars = usize::from(battery_bar_count(level));
+        let pad_x = 3.2 * scale;
+        let pad_y = 3.0 * scale;
+        let bar_gap = 1.3 * scale;
+        let inner_w = bw - 2.0 * pad_x;
+        let bar_w = (inner_w - 4.0 * bar_gap) / 5.0;
+        let bar_y0 = by + pad_y;
+        let bar_y1 = by + bh - pad_y;
+        let bar_r = 0.55 * scale;
+
+        for i in 0..bars {
+            let x0 = bx + pad_x + i as f32 * (bar_w + bar_gap);
+            let x1 = x0 + bar_w;
+            let px0 = (x0.floor() as isize).max(0) as usize;
+            let px1 = (x1.ceil() as usize).min(width);
+            let py0 = (bar_y0.floor() as isize).max(0) as usize;
+            let py1 = (bar_y1.ceil() as usize).min(height);
+
+            for y in py0..py1 {
+                let py = y as f32 + 0.5;
+                for x in px0..px1 {
+                    let px = x as f32 + 0.5;
+                    let d = sd_rounded_box(px, py, x0, bar_y0, x1, bar_y1, bar_r);
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (cov * f32::from(ia)).round() as u8;
+                        pixels[y * width + x] = blend_over(pixels[y * width + x], ir, ig, ib, a);
+                    }
+                }
+            }
+        }
+    }
+
+    // Crisp native Windows 11 Segoe UI Semibold percentage text beside the battery
+    let label = match level_opt {
+        Some(lvl) => format!("{lvl}%"),
+        None => "--".to_string(),
+    };
+    let font_px = (14.0 * scale).round().max(11.0) as i32;
+    let work_w = (width * 2).max(128);
+    let work_h = (height * 2).max(48);
+    let luma = rasterize_hinted_text(&label, "Segoe UI Semibold", work_w, work_h, font_px)?;
+    if let Some((min_x, min_y, max_x, max_y)) = tight_ink_bounds(&luma, work_w, work_h) {
+        let ink_w = max_x - min_x;
+        let ink_h = max_y - min_y;
+        let dst_x = (nub_x + nub_w + 5.5 * scale).round() as usize;
+        let dst_y = height.saturating_sub(ink_h) / 2;
+        let text_tone = if offline { IconTone::Muted } else { IconTone::Normal };
+
+        for ry in 0..ink_h {
+            let ty = dst_y + ry;
+            if ty >= height {
+                break;
+            }
+            for rx in 0..ink_w {
+                let tx = dst_x + rx;
+                if tx >= width {
+                    break;
+                }
+                let lum = luma[(min_y + ry) * work_w + (min_x + rx)];
+                let a = contrast_alpha(lum, text_tone, light_taskbar);
+                if a > 0 {
+                    pixels[ty * width + tx] = blend_over(pixels[ty * width + tx], tr, tg, tb, a);
+                }
+            }
+        }
+    }
+
+    // Floor alpha to 1 across the full widget rect so UpdateLayeredWindow hit-testing catches
+    // hover and right/left clicks anywhere inside the widget pill.
+    for px in &mut pixels {
+        if (*px >> 24) == 0 {
+            *px = 0x0100_0000;
+        }
+    }
+
+    Ok(pixels)
 }
 
 pub fn render_rgba(
@@ -623,5 +935,53 @@ mod tests {
             user_after <= user_before + 8,
             "USER handles leaked: before={user_before}, after={user_after}"
         );
+    }
+
+    #[test]
+    fn renders_atk_style_discharging_bars_and_charging_orange_bolt_widget() {
+        use crate::protocol::{BatteryReading, ConnectionMode};
+
+        let discharging_100 = HeadsetStatus::Connected(BatteryReading {
+            level: 100,
+            state: ChargeState::Discharging,
+            mode: ConnectionMode::Dongle,
+            raw_state: 0x02,
+        });
+        let pixels_100 = render_widget_bgra(&discharging_100, 86, 32, false, false)
+            .expect("discharging widget render");
+        assert_eq!(pixels_100.len(), 86 * 32);
+        // Every pixel must have alpha >= 1 so UpdateLayeredWindow hit-testing covers the full widget
+        assert!(pixels_100.iter().all(|&p| (p >> 24) >= 1));
+        // Battery interior must have bright bar pixels and text area (x >= 34) must have bright "100%" pixels
+        assert!(pixels_100.iter().any(|&p| (p >> 24) >= 220));
+        let has_text = (8..24).any(|y| (34..82).any(|x| (pixels_100[y * 86 + x] >> 24) >= 200));
+        assert!(has_text, "percentage text missing in widget");
+        // Discharging must not contain orange charging bolt pixels
+        let has_orange = pixels_100.iter().any(|&p| {
+            let a = (p >> 24) & 0xFF;
+            let r = (p >> 16) & 0xFF;
+            let b = p & 0xFF;
+            a > 180 && r > 200 && b < 60
+        });
+        assert!(!has_orange, "discharging widget should not draw orange bolt");
+
+        let charging_100 = HeadsetStatus::Connected(BatteryReading {
+            level: 100,
+            state: ChargeState::Charging,
+            mode: ConnectionMode::Wired,
+            raw_state: 0x03,
+        });
+        let pixels_chg = render_widget_bgra(&charging_100, 86, 32, false, false)
+            .expect("charging widget render");
+        let has_orange_bolt = (8..24).any(|y| {
+            (10..26).any(|x| {
+                let p = pixels_chg[y * 86 + x];
+                let a = (p >> 24) & 0xFF;
+                let r = (p >> 16) & 0xFF;
+                let b = p & 0xFF;
+                a > 200 && r > 200 && b < 60
+            })
+        });
+        assert!(has_orange_bolt, "charging widget must draw orange lightning bolt");
     }
 }

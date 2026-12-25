@@ -44,6 +44,58 @@ fn mode_label(mode: ConnectionMode) -> &'static str {
     }
 }
 
+pub fn battery_bar_count(level: u8) -> u8 {
+    if level == 0 {
+        0
+    } else {
+        level.saturating_add(19).saturating_div(20).min(5)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ReconnectHold {
+    last_connected: Option<HeadsetStatus>,
+    grace_polls_left: u8,
+    in_grace: bool,
+}
+
+impl ReconnectHold {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn start_hotplug_grace(&mut self) {
+        self.in_grace = true;
+        self.grace_polls_left = 8;
+    }
+
+    pub fn resolve(&mut self, incoming: HeadsetStatus) -> (HeadsetStatus, bool) {
+        match incoming {
+            HeadsetStatus::Connected(_) => {
+                self.last_connected = Some(incoming);
+                self.grace_polls_left = 0;
+                self.in_grace = false;
+                (incoming, false)
+            }
+            HeadsetStatus::Offline(_) | HeadsetStatus::Disconnected => {
+                if !self.in_grace && self.last_connected.is_some() {
+                    self.in_grace = true;
+                    self.grace_polls_left = 4;
+                }
+                if self.grace_polls_left > 0 {
+                    self.grace_polls_left -= 1;
+                    let display = self.last_connected.unwrap_or(incoming);
+                    (display, true)
+                } else {
+                    self.in_grace = false;
+                    self.last_connected = None;
+                    (incoming, false)
+                }
+            }
+        }
+    }
+}
+
 pub fn build_tray_view(status: &HeadsetStatus) -> TrayView {
     match status {
         HeadsetStatus::Connected(reading) => {
@@ -308,5 +360,50 @@ mod tests {
             None
         );
         assert_eq!(tracker.evaluate(&HeadsetStatus::Disconnected), None);
+    }
+
+    #[test]
+    fn maps_battery_percentage_to_five_discrete_bars() {
+        assert_eq!(battery_bar_count(0), 0);
+        assert_eq!(battery_bar_count(1), 1);
+        assert_eq!(battery_bar_count(20), 1);
+        assert_eq!(battery_bar_count(21), 2);
+        assert_eq!(battery_bar_count(40), 2);
+        assert_eq!(battery_bar_count(60), 3);
+        assert_eq!(battery_bar_count(80), 4);
+        assert_eq!(battery_bar_count(81), 5);
+        assert_eq!(battery_bar_count(100), 5);
+    }
+
+    #[test]
+    fn reconnect_hold_bridges_cable_unplug_radio_wakeup_without_offline_flash() {
+        let mut hold = ReconnectHold::new();
+        let wired_full = reading(100, ChargeState::Full, ConnectionMode::Wired);
+        let dongle_100 = reading(100, ChargeState::Discharging, ConnectionMode::Dongle);
+
+        assert_eq!(hold.resolve(wired_full), (wired_full, false));
+
+        // User unplugs USB-C: WM_DEVICECHANGE starts hotplug grace; dongle is Offline for first 2 polls
+        hold.start_hotplug_grace();
+        let (disp1, retry1) = hold.resolve(HeadsetStatus::Offline(ConnectionMode::Dongle));
+        assert_eq!(disp1, wired_full);
+        assert!(retry1);
+
+        // Dongle radio finishes waking up on next fast poll -> immediately switches to live 100% Dongle
+        assert_eq!(hold.resolve(dongle_100), (dongle_100, false));
+
+        // If user actually turns headset off, grace expires and displays Offline
+        let mut off_disp = dongle_100;
+        let mut still_retrying = true;
+        for _ in 0..10 {
+            let (d, r) = hold.resolve(HeadsetStatus::Offline(ConnectionMode::Dongle));
+            off_disp = d;
+            still_retrying = r;
+            if !r {
+                break;
+            }
+        }
+        assert_eq!(off_disp, HeadsetStatus::Offline(ConnectionMode::Dongle));
+        assert!(!still_retrying);
     }
 }

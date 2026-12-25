@@ -67,9 +67,10 @@ pub fn parse_battery_response(buf: &[u8], mode: ConnectionMode) -> Option<Headse
         0x04 => ChargeState::Full,
         other => ChargeState::Unknown(other),
     };
+    let effective_level = if state == ChargeState::Full { 100 } else { level };
 
     Some(HeadsetStatus::Connected(BatteryReading {
-        level,
+        level: effective_level,
         state,
         mode,
         raw_state,
@@ -167,6 +168,19 @@ mod tests {
         let full_pkt = [0x55, 0x65, 100, 0x04];
         assert_eq!(
             parse_battery_response(&full_pkt, ConnectionMode::Wired),
+            Some(HeadsetStatus::Connected(BatteryReading {
+                level: 100,
+                state: ChargeState::Full,
+                mode: ConnectionMode::Wired,
+                raw_state: 0x04,
+            }))
+        );
+
+        // ATK N9 V2 firmware reports state=0x04 with stale byte[2]=0x3C (60) when fully charged over USB-C;
+        // ATK Web Hub displays 100% for state=0x04.
+        let full_stale_pkt = [0x55, 0x65, 0x3C, 0x04];
+        assert_eq!(
+            parse_battery_response(&full_stale_pkt, ConnectionMode::Wired),
             Some(HeadsetStatus::Connected(BatteryReading {
                 level: 100,
                 state: ChargeState::Full,
