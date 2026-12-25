@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod hid;
+pub mod icon;
 pub mod protocol;
 pub mod state;
 
