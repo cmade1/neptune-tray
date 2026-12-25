@@ -347,7 +347,7 @@ pub fn render_widget_bgra(
     light_taskbar: bool,
     hovered: bool,
 ) -> Result<Vec<u32>, u32> {
-    let scale = (height as f32 / 32.0).max(0.75);
+    let scale = (height as f32 / 28.0).max(0.75);
     let mut pixels = vec![0u32; width * height];
 
     // Optional Windows 11 subtle hover pill behind the widget
@@ -358,8 +358,8 @@ pub fn render_widget_bgra(
             (0xFFu8, 0xFF, 0xFF, 22u8)
         };
         let pad_x = 1.0 * scale;
-        let pad_y = 2.0 * scale;
-        let rad = 5.0 * scale;
+        let pad_y = 1.0 * scale;
+        let rad = 4.5 * scale;
         for y in 0..height {
             let py = y as f32 + 0.5;
             for x in 0..width {
@@ -411,17 +411,17 @@ pub fn render_widget_bgra(
         (0xF0, 0xF2, 0xF6)
     };
 
-    // Battery body geometry matching ATK Web Hub (22x13 body + 2.2x5 positive nub)
-    let bx = 7.0 * scale;
-    let bw = 22.0 * scale;
-    let bh = 13.0 * scale;
+    // Compact ATK Web Hub proportions matching Windows 11 taskbar clock height (18x10.5 body + 1.8x4.2 nub)
+    let bx = 4.0 * scale;
+    let bw = 18.0 * scale;
+    let bh = 10.5 * scale;
     let by = (height as f32 - bh) * 0.5;
-    let half_stroke = 0.8 * scale;
-    let rad = 2.2 * scale;
+    let half_stroke = 0.72 * scale;
+    let rad = 1.9 * scale;
 
-    let nub_w = 2.2 * scale;
-    let nub_h = 5.0 * scale;
-    let nub_x = bx + bw + 0.5 * scale;
+    let nub_w = 1.8 * scale;
+    let nub_h = 4.2 * scale;
+    let nub_x = bx + bw + 0.4 * scale;
     let nub_y = (height as f32 - nub_h) * 0.5;
 
     let gap_x0 = bx + bw * 0.30;
@@ -540,14 +540,14 @@ pub fn render_widget_bgra(
     } else if let Some(level) = level_opt {
         // 1..=5 vertical rounded battery bars inside body (ATK Hub image 1)
         let bars = usize::from(battery_bar_count(level));
-        let pad_x = 3.2 * scale;
-        let pad_y = 3.0 * scale;
-        let bar_gap = 1.3 * scale;
+        let pad_x = 2.6 * scale;
+        let pad_y = 2.5 * scale;
+        let bar_gap = 1.05 * scale;
         let inner_w = bw - 2.0 * pad_x;
         let bar_w = (inner_w - 4.0 * bar_gap) / 5.0;
         let bar_y0 = by + pad_y;
         let bar_y1 = by + bh - pad_y;
-        let bar_r = 0.55 * scale;
+        let bar_r = 0.45 * scale;
 
         for i in 0..bars {
             let x0 = bx + pad_x + i as f32 * (bar_w + bar_gap);
@@ -572,19 +572,19 @@ pub fn render_widget_bgra(
         }
     }
 
-    // Crisp native Windows 11 Segoe UI Semibold percentage text beside the battery
+    // Crisp native Windows 11 Segoe UI Semibold percentage text matching the taskbar clock height
     let label = match level_opt {
         Some(lvl) => format!("{lvl}%"),
         None => "--".to_string(),
     };
-    let font_px = (14.0 * scale).round().max(11.0) as i32;
+    let font_px = (12.5 * scale).round().max(10.0) as i32;
     let work_w = (width * 2).max(128);
     let work_h = (height * 2).max(48);
     let luma = rasterize_hinted_text(&label, "Segoe UI Semibold", work_w, work_h, font_px)?;
     if let Some((min_x, min_y, max_x, max_y)) = tight_ink_bounds(&luma, work_w, work_h) {
         let ink_w = max_x - min_x;
         let ink_h = max_y - min_y;
-        let dst_x = (nub_x + nub_w + 5.5 * scale).round() as usize;
+        let dst_x = (nub_x + nub_w + 4.5 * scale).round() as usize;
         let dst_y = height.saturating_sub(ink_h) / 2;
         let text_tone = if offline { IconTone::Muted } else { IconTone::Normal };
 
@@ -947,16 +947,13 @@ mod tests {
             mode: ConnectionMode::Dongle,
             raw_state: 0x02,
         });
-        let pixels_100 = render_widget_bgra(&discharging_100, 86, 32, false, false)
+        let pixels_100 = render_widget_bgra(&discharging_100, 66, 28, false, false)
             .expect("discharging widget render");
-        assert_eq!(pixels_100.len(), 86 * 32);
-        // Every pixel must have alpha >= 1 so UpdateLayeredWindow hit-testing covers the full widget
+        assert_eq!(pixels_100.len(), 66 * 28);
         assert!(pixels_100.iter().all(|&p| (p >> 24) >= 1));
-        // Battery interior must have bright bar pixels and text area (x >= 34) must have bright "100%" pixels
         assert!(pixels_100.iter().any(|&p| (p >> 24) >= 220));
-        let has_text = (8..24).any(|y| (34..82).any(|x| (pixels_100[y * 86 + x] >> 24) >= 200));
+        let has_text = (6..22).any(|y| (27..63).any(|x| (pixels_100[y * 66 + x] >> 24) >= 200));
         assert!(has_text, "percentage text missing in widget");
-        // Discharging must not contain orange charging bolt pixels
         let has_orange = pixels_100.iter().any(|&p| {
             let a = (p >> 24) & 0xFF;
             let r = (p >> 16) & 0xFF;
@@ -971,11 +968,11 @@ mod tests {
             mode: ConnectionMode::Wired,
             raw_state: 0x03,
         });
-        let pixels_chg = render_widget_bgra(&charging_100, 86, 32, false, false)
+        let pixels_chg = render_widget_bgra(&charging_100, 66, 28, false, false)
             .expect("charging widget render");
-        let has_orange_bolt = (8..24).any(|y| {
-            (10..26).any(|x| {
-                let p = pixels_chg[y * 86 + x];
+        let has_orange_bolt = (6..22).any(|y| {
+            (7..21).any(|x| {
+                let p = pixels_chg[y * 66 + x];
                 let a = (p >> 24) & 0xFF;
                 let r = (p >> 16) & 0xFF;
                 let b = p & 0xFF;

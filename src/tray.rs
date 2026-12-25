@@ -63,8 +63,8 @@ const HOTPLUG_RETRY_MS: u32 = 1_200;
 const DOCK_SYNC_MS: u32 = 500;
 const TOAST_LIFETIME_MS: u32 = 10_000;
 
-const BASE_WIDGET_W: usize = 86;
-const BASE_WIDGET_H: usize = 32;
+const BASE_WIDGET_W: usize = 66;
+const BASE_WIDGET_H: usize = 28;
 
 const IDM_REFRESH: usize = 1001;
 const IDM_AUTOSTART: usize = 1002;
@@ -276,11 +276,13 @@ impl AppState {
                 && GetWindowRect(notify, &mut notify_rect) != 0
                 && (notify_rect.right - notify_rect.left) > 20;
 
-            let pad = ((4 * dpi) / 96) as i32;
+            // Tuck flush against the visible `^` overflow chevron (TrayNotifyWnd includes ~12px
+            // invisible left padding before the chevron glyph).
+            let inset = ((8 * dpi) / 96) as i32;
             let anchor_right = if has_notify {
-                notify_rect.left - pad
+                notify_rect.left + inset
             } else {
-                tray_rect.right - ((240 * dpi) / 96) as i32
+                tray_rect.right - ((232 * dpi) / 96) as i32
             };
 
             let x = (anchor_right - self.width as i32).max(0);
