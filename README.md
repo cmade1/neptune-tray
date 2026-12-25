@@ -6,11 +6,11 @@ ATK's configuration tool runs in a Chromium browser tab over WebHID. `neptune-tr
 
 ## What it does
 
-- Displays a Windows 11-style headset silhouette with the live numeric battery percentage (`1`-`100`, or `--` when powered off) in the system tray.
+- Displays crisp monochrome numeric battery percentage (`1`-`100`, or `--` when powered off) matching Windows 11 system tray icons, with a charging bolt beside the number while plugged in.
 - Reads battery telemetry over both the **2.4 GHz USB dongle** and a direct **USB-C cable** connection. When both are plugged in, it prefers the wired interface and falls back to the dongle if needed.
 - Opens the HID device in shared overlapped mode only for the duration of each poll (< 1 second every 30 seconds) and closes the handle right after, leaving the device free when you open ATK Web Hub for EQ changes.
 - Refreshes within 600 ms when you plug or unplug the USB-C cable or receiver (`WM_DEVICECHANGE`).
-- Adapts icon text color to light and dark Windows taskbars (`SystemUsesLightTheme`), turns green with an underline bar while charging, amber at `<= 20%`, and red at `<= 10%`.
+- Adapts monochrome foreground color to light and dark Windows taskbars (`SystemUsesLightTheme`).
 - Sends one Windows notification when discharging drops to `20%` or below, and resets once charging starts or battery recovers to `25%`.
 - Restores the tray icon if `explorer.exe` restarts (`TaskbarCreated`) and prevents duplicate instances via a named Win32 mutex.
 

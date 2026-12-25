@@ -65,161 +65,240 @@ fn premultiply_bgra(r: u8, g: u8, b: u8, a: u8) -> u32 {
     (u32::from(a) << 24) | (pr << 16) | (pg << 8) | pb
 }
 
-struct Palette {
-    text: (u8, u8, u8),
-    arch: (u8, u8, u8, u8),
+fn foreground_pixel(tone: IconTone, light_taskbar: bool) -> u32 {
+    let (r, g, b) = if light_taskbar {
+        (0x1F, 0x23, 0x28)
+    } else {
+        (0xFF, 0xFF, 0xFF)
+    };
+    let alpha = match tone {
+        IconTone::Muted => 170,
+        _ => 255,
+    };
+    premultiply_bgra(r, g, b, alpha)
 }
-
-fn palette(tone: IconTone, light_taskbar: bool) -> Palette {
-    match tone {
-        IconTone::Normal => {
-            if light_taskbar {
-                Palette {
-                    text: (0x1F, 0x23, 0x28),
-                    arch: (0x3C, 0x44, 0x4E, 195),
-                }
-            } else {
-                Palette {
-                    text: (0xFF, 0xFF, 0xFF),
-                    arch: (0xC8, 0xD0, 0xDC, 195),
-                }
-            }
-        }
-        IconTone::Charging => {
-            if light_taskbar {
-                Palette {
-                    text: (0x0F, 0x7B, 0x0F),
-                    arch: (0x0F, 0x7B, 0x0F, 210),
-                }
-            } else {
-                Palette {
-                    text: (0x6C, 0xCB, 0x5F),
-                    arch: (0x6C, 0xCB, 0x5F, 210),
-                }
-            }
-        }
-        IconTone::Low => Palette {
-            text: (0xF5, 0x9E, 0x0B),
-            arch: (0xF5, 0x9E, 0x0B, 210),
-        },
-        IconTone::Critical => Palette {
-            text: (0xEF, 0x44, 0x44),
-            arch: (0xEF, 0x44, 0x44, 210),
-        },
-        IconTone::Muted => Palette {
-            text: (0x8B, 0x94, 0x9E),
-            arch: (0x8B, 0x94, 0x9E, 165),
-        },
-    }
-}
-
-// Crisp 1px-stroke Windows 11 headphone headband + side earcups across top 7 rows of a 16x16 grid.
-const HEADSET_ARCH_16: [&[u8; 16]; 7] = [
-    b"....########....",
-    b"..##........##..",
-    b".#............#.",
-    b"##............##",
-    b"##............##",
-    b"##............##",
-    b".#............#.",
-];
 
 struct Glyph {
     width: usize,
-    rows: [&'static [u8]; 7],
+    rows: &'static [&'static [u8]],
 }
 
-fn glyph_regular(ch: char) -> Glyph {
+// Crisp 5x11 sans-serif digits matching Windows 11 taskbar clock weight and height.
+fn glyph_5x11(ch: char) -> Glyph {
+    match ch {
+        '0' => Glyph {
+            width: 5,
+            rows: &[
+                b".###.", b"#...#", b"#...#", b"#...#", b"#...#", b"#...#", b"#...#", b"#...#",
+                b"#...#", b"#...#", b".###.",
+            ],
+        },
+        '1' => Glyph {
+            width: 4,
+            rows: &[
+                b"..#.", b".##.", b"#.#.", b"..#.", b"..#.", b"..#.", b"..#.", b"..#.", b"..#.",
+                b"..#.", b"..#.",
+            ],
+        },
+        '2' => Glyph {
+            width: 5,
+            rows: &[
+                b".###.", b"#...#", b"....#", b"....#", b"...#.", b"..#..", b".#...", b"#....",
+                b"#....", b"#....", b"#####",
+            ],
+        },
+        '3' => Glyph {
+            width: 5,
+            rows: &[
+                b".###.", b"#...#", b"....#", b"....#", b"..##.", b"....#", b"....#", b"....#",
+                b"....#", b"#...#", b".###.",
+            ],
+        },
+        '4' => Glyph {
+            width: 5,
+            rows: &[
+                b"...#.", b"..##.", b".#.#.", b"#..#.", b"#..#.", b"#..#.", b"#####", b"...#.",
+                b"...#.", b"...#.", b"...#.",
+            ],
+        },
+        '5' => Glyph {
+            width: 5,
+            rows: &[
+                b"#####", b"#....", b"#....", b"#....", b"####.", b"....#", b"....#", b"....#",
+                b"....#", b"#...#", b".###.",
+            ],
+        },
+        '6' => Glyph {
+            width: 5,
+            rows: &[
+                b".###.", b"#...#", b"#....", b"#....", b"####.", b"#...#", b"#...#", b"#...#",
+                b"#...#", b"#...#", b".###.",
+            ],
+        },
+        '7' => Glyph {
+            width: 5,
+            rows: &[
+                b"#####", b"....#", b"....#", b"...#.", b"...#.", b"..#..", b"..#..", b".#...",
+                b".#...", b".#...", b".#...",
+            ],
+        },
+        '8' => Glyph {
+            width: 5,
+            rows: &[
+                b".###.", b"#...#", b"#...#", b"#...#", b".###.", b"#...#", b"#...#", b"#...#",
+                b"#...#", b"#...#", b".###.",
+            ],
+        },
+        '9' => Glyph {
+            width: 5,
+            rows: &[
+                b".###.", b"#...#", b"#...#", b"#...#", b".####", b"....#", b"....#", b"....#",
+                b"....#", b"#...#", b".###.",
+            ],
+        },
+        _ => Glyph {
+            width: 5,
+            rows: &[
+                b".....", b".....", b".....", b".....", b".....", b"#####", b".....", b".....",
+                b".....", b".....", b".....",
+            ],
+        },
+    }
+}
+
+// Crisp 4x10 digits for charging (2 digits + side lightning bolt) and non-charging "100".
+fn glyph_4x10(ch: char) -> Glyph {
     match ch {
         '0' => Glyph {
             width: 4,
-            rows: [b".##.", b"#..#", b"#..#", b"#..#", b"#..#", b"#..#", b".##."],
+            rows: &[
+                b".##.", b"#..#", b"#..#", b"#..#", b"#..#", b"#..#", b"#..#", b"#..#", b"#..#",
+                b".##.",
+            ],
         },
         '1' => Glyph {
             width: 3,
-            rows: [b".#.", b"##.", b".#.", b".#.", b".#.", b".#.", b"###"],
+            rows: &[
+                b"..#", b".##", b"#.#", b"..#", b"..#", b"..#", b"..#", b"..#", b"..#", b"..#",
+            ],
         },
         '2' => Glyph {
             width: 4,
-            rows: [b".##.", b"#..#", b"...#", b"..#.", b".#..", b"#...", b"####"],
+            rows: &[
+                b".##.", b"#..#", b"...#", b"...#", b"..#.", b".#..", b"#...", b"#...", b"#...",
+                b"####",
+            ],
         },
         '3' => Glyph {
             width: 4,
-            rows: [b"###.", b"...#", b"...#", b".##.", b"...#", b"...#", b"###."],
+            rows: &[
+                b"###.", b"...#", b"...#", b"...#", b".##.", b"...#", b"...#", b"...#", b"...#",
+                b"###.",
+            ],
         },
         '4' => Glyph {
             width: 4,
-            rows: [b"#..#", b"#..#", b"#..#", b"####", b"...#", b"...#", b"...#"],
+            rows: &[
+                b"#..#", b"#..#", b"#..#", b"#..#", b"####", b"...#", b"...#", b"...#", b"...#",
+                b"...#",
+            ],
         },
         '5' => Glyph {
             width: 4,
-            rows: [b"####", b"#...", b"###.", b"...#", b"...#", b"#..#", b".##."],
+            rows: &[
+                b"####", b"#...", b"#...", b"###.", b"...#", b"...#", b"...#", b"...#", b"#..#",
+                b".##.",
+            ],
         },
         '6' => Glyph {
             width: 4,
-            rows: [b".##.", b"#...", b"###.", b"#..#", b"#..#", b"#..#", b".##."],
+            rows: &[
+                b".##.", b"#...", b"#...", b"###.", b"#..#", b"#..#", b"#..#", b"#..#", b"#..#",
+                b".##.",
+            ],
         },
         '7' => Glyph {
             width: 4,
-            rows: [b"####", b"...#", b"..#.", b"..#.", b".#..", b".#..", b".#.."],
+            rows: &[
+                b"####", b"...#", b"...#", b"..#.", b"..#.", b".#..", b".#..", b".#..", b".#..",
+                b".#..",
+            ],
         },
         '8' => Glyph {
             width: 4,
-            rows: [b".##.", b"#..#", b"#..#", b".##.", b"#..#", b"#..#", b".##."],
+            rows: &[
+                b".##.", b"#..#", b"#..#", b"#..#", b".##.", b"#..#", b"#..#", b"#..#", b"#..#",
+                b".##.",
+            ],
         },
         '9' => Glyph {
             width: 4,
-            rows: [b".##.", b"#..#", b"#..#", b".###", b"...#", b"...#", b".##."],
+            rows: &[
+                b".##.", b"#..#", b"#..#", b"#..#", b".###", b"...#", b"...#", b"...#", b"#..#",
+                b".##.",
+            ],
         },
         _ => Glyph {
-            width: 3,
-            rows: [b"...", b"...", b"...", b"###", b"...", b"...", b"..."],
+            width: 4,
+            rows: &[
+                b"....", b"....", b"....", b"....", b"####", b"....", b"....", b"....", b"....",
+                b"....",
+            ],
         },
     }
 }
 
-fn glyph_compact(ch: char) -> Glyph {
+// Compact 3x10 digits used only for 3-digit charging ("100" + bolt).
+fn glyph_compact_3x10(ch: char) -> Glyph {
     match ch {
         '1' => Glyph {
             width: 2,
-            rows: [b".#", b"##", b".#", b".#", b".#", b".#", b"##"],
+            rows: &[
+                b".#", b"##", b".#", b".#", b".#", b".#", b".#", b".#", b".#", b".#",
+            ],
         },
         '0' => Glyph {
             width: 3,
-            rows: [b".#.", b"#.#", b"#.#", b"#.#", b"#.#", b"#.#", b".#."],
+            rows: &[
+                b".#.", b"#.#", b"#.#", b"#.#", b"#.#", b"#.#", b"#.#", b"#.#", b"#.#", b".#.",
+            ],
         },
-        other => glyph_regular(other),
+        other => glyph_4x10(other),
     }
 }
 
+const BOLT_4X9: [&[u8; 4]; 9] = [
+    b"..#.", b".##.", b".#..", b"####", b".###", b"..#.", b".##.", b".#..", b"#...",
+];
+
 pub fn render_grid_16(spec: &IconSpec, light_taskbar: bool) -> [u32; 256] {
     let mut grid = [0u32; 256];
-    let pal = palette(spec.tone, light_taskbar);
-    let (tr, tg, tb) = pal.text;
-    let (ar, ag, ab, aa) = pal.arch;
-    let arch_px = premultiply_bgra(ar, ag, ab, aa);
-    let digit_px = premultiply_bgra(tr, tg, tb, 255);
+    let fg = foreground_pixel(spec.tone, light_taskbar);
+    let chars: Vec<char> = spec.text.chars().collect();
+    let charging = spec.charging_bar;
 
-    for (y, row) in HEADSET_ARCH_16.iter().enumerate() {
-        for (x, &cell) in row.iter().enumerate() {
-            if cell == b'#' {
-                grid[y * 16 + x] = arch_px;
-            }
-        }
+    let (glyphs, gap, height, mut bolt_gap): (Vec<Glyph>, usize, usize, usize) =
+        if chars.len() >= 3 && charging {
+            (chars.into_iter().map(glyph_compact_3x10).collect(), 1, 10, 1)
+        } else if chars.len() >= 3 {
+            (chars.into_iter().map(glyph_4x10).collect(), 1, 10, 0)
+        } else if charging {
+            (chars.into_iter().map(glyph_4x10).collect(), 1, 10, 2)
+        } else {
+            (chars.into_iter().map(glyph_5x11).collect(), 2, 11, 0)
+        };
+
+    let digits_w: usize = glyphs.iter().map(|g| g.width).sum::<usize>()
+        + gap * glyphs.len().saturating_sub(1);
+    let bolt_w = if charging { 4 } else { 0 };
+    let mut total_w = digits_w + if charging { bolt_gap + bolt_w } else { 0 };
+    if total_w > 16 && charging {
+        bolt_gap = 1;
+        total_w = digits_w + bolt_gap + bolt_w;
     }
 
-    let chars: Vec<char> = spec.text.chars().collect();
-    let compact = chars.len() >= 3;
-    let glyphs: Vec<Glyph> = chars
-        .into_iter()
-        .map(|c| if compact { glyph_compact(c) } else { glyph_regular(c) })
-        .collect();
-
-    let gap = 1usize;
-    let total_w: usize = glyphs.iter().map(|g| g.width).sum::<usize>()
-        + gap * glyphs.len().saturating_sub(1);
     let start_x = 16usize.saturating_sub(total_w) / 2;
-    let start_y = if spec.charging_bar { 6 } else { 7 };
+    let start_y = (16usize.saturating_sub(height)) / 2;
 
     let mut cx = start_x;
     for g in &glyphs {
@@ -231,19 +310,24 @@ pub fn render_grid_16(spec: &IconSpec, light_taskbar: bool) -> [u32; 256] {
             for (gx, &cell) in row.iter().enumerate() {
                 let px = cx + gx;
                 if cell == b'#' && px < 16 {
-                    grid[py * 16 + px] = digit_px;
+                    grid[py * 16 + px] = fg;
                 }
             }
         }
         cx += g.width + gap;
     }
 
-    if spec.charging_bar {
-        let bar_top = premultiply_bgra(tr, tg, tb, 255);
-        let bar_bot = premultiply_bgra(tr, tg, tb, 160);
-        for x in 3..13 {
-            grid[14 * 16 + x] = bar_top;
-            grid[15 * 16 + x] = bar_bot;
+    if charging {
+        let bx = start_x + digits_w + bolt_gap;
+        let by = (16 - BOLT_4X9.len()) / 2;
+        for (gy, row) in BOLT_4X9.iter().enumerate() {
+            for (gx, &cell) in row.iter().enumerate() {
+                let px = bx + gx;
+                let py = by + gy;
+                if cell == b'#' && px < 16 && py < 16 {
+                    grid[py * 16 + px] = fg;
+                }
+            }
         }
     }
 
@@ -335,7 +419,7 @@ mod tests {
     };
 
     #[test]
-    fn renders_headphone_arch_digits_and_charging_bar_on_16x16_grid() {
+    fn renders_monochrome_windows_digits_and_side_charging_bolt_on_16x16_grid() {
         let dark_40 = render_grid_16(
             &IconSpec {
                 text: "40".to_string(),
@@ -344,13 +428,31 @@ mod tests {
             },
             false,
         );
-        assert_ne!(dark_40[4], 0, "top headband arch missing");
-        assert_ne!(dark_40[3 * 16], 0, "left earcup missing");
-        assert!(
-            dark_40[7 * 16..14 * 16].contains(&0xFFFF_FFFF),
-            "pure white digits expected on dark taskbar"
+        assert!(dark_40[0..16].iter().all(|&p| p == 0), "top row should be clean");
+        assert!(dark_40.contains(&0xFFFF_FFFF));
+        assert!(dark_40.iter().all(|&p| p == 0 || p == 0xFFFF_FFFF));
+
+        let dark_15 = render_grid_16(
+            &IconSpec {
+                text: "15".to_string(),
+                tone: IconTone::Low,
+                charging_bar: false,
+            },
+            false,
         );
-        assert_eq!(dark_40[14 * 16 + 8], 0);
+        assert!(dark_15.iter().all(|&p| p == 0 || p == 0xFFFF_FFFF));
+
+        let dark_60_chg = render_grid_16(
+            &IconSpec {
+                text: "60".to_string(),
+                tone: IconTone::Charging,
+                charging_bar: true,
+            },
+            false,
+        );
+        assert!(dark_60_chg.iter().all(|&p| p == 0 || p == 0xFFFF_FFFF));
+        let has_right_bolt = (3..12).any(|y| (11..16).any(|x| dark_60_chg[y * 16 + x] == 0xFFFF_FFFF));
+        assert!(has_right_bolt, "side lightning bolt missing when charging");
 
         let light_40 = render_grid_16(
             &IconSpec {
@@ -360,25 +462,8 @@ mod tests {
             },
             true,
         );
-        assert!(
-            light_40[7 * 16..14 * 16].contains(&0xFF1F_2328),
-            "dark charcoal digits expected on light taskbar"
-        );
-
-        let charging_100 = render_grid_16(
-            &IconSpec {
-                text: "100".to_string(),
-                tone: IconTone::Charging,
-                charging_bar: true,
-            },
-            false,
-        );
-        assert_ne!(charging_100[14 * 16 + 8], 0, "charging bar missing");
-        assert!(
-            charging_100[6 * 16..13 * 16]
-                .iter()
-                .any(|&p| (p >> 24) == 0xFF)
-        );
+        assert!(light_40.contains(&0xFF1F_2328));
+        assert!(light_40.iter().all(|&p| p == 0 || p == 0xFF1F_2328));
     }
 
     #[test]
