@@ -268,12 +268,14 @@ fn draw_smooth_bolt(
     let sw = (bw * SS) as f32;
     let sh = (bh * SS) as f32;
     let poly = [
-        (sw * 0.62, sh * 0.00),
-        (sw * 0.06, sh * 0.53),
-        (sw * 0.48, sh * 0.53),
-        (sw * 0.32, sh * 1.00),
-        (sw * 0.94, sh * 0.43),
-        (sw * 0.52, sh * 0.43),
+        (sw * 0.80, sh * 0.00),
+        (sw * 0.42, sh * 0.00),
+        (sw * 0.00, sh * 0.57),
+        (sw * 0.46, sh * 0.57),
+        (sw * 0.18, sh * 1.00),
+        (sw * 0.46, sh * 1.00),
+        (sw * 1.00, sh * 0.41),
+        (sw * 0.54, sh * 0.41),
     ];
 
     for y in 0..bh {
@@ -321,8 +323,8 @@ pub fn render_rgba(
         "Segoe UI Semibold"
     };
 
-    let bolt_w = if charging { (width / 4).max(4) } else { 0 };
-    let bolt_h = if charging { ((height * 68) / 100).max(10) } else { 0 };
+    let bolt_w = if charging { ((width * 5) / 16).max(5) } else { 0 };
+    let bolt_h = if charging { ((height * 82) / 100).max(13) } else { 0 };
     let bolt_gap = if charging { (width / 16).max(1) } else { 0 };
     let max_text_w = width.saturating_sub(bolt_w + bolt_gap).max(8);
 
@@ -532,9 +534,13 @@ mod tests {
         assert!(dark_60_chg
             .iter()
             .all(|&p| is_monochrome_white_premultiplied(p)));
-        let has_right_bolt =
-            (2..14).any(|y| (12..16).any(|x| (dark_60_chg[y * 16 + x] >> 24) > 150));
-        assert!(has_right_bolt, "side lightning bolt missing when charging");
+        let bolt_bright_rows = (1..15)
+            .filter(|&y| (11..16).any(|x| dark_60_chg[y * 16 + x] == 0xFFFF_FFFF))
+            .count();
+        assert!(
+            bolt_bright_rows >= 8,
+            "charging lightning bolt must be tall and full-brightness (got {bolt_bright_rows} bright rows)"
+        );
 
         let light_40 = render_grid_16(
             &IconSpec {
