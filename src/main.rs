@@ -2,6 +2,7 @@
 
 pub mod hid;
 pub mod protocol;
+pub mod state;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
