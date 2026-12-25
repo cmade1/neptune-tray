@@ -1,10 +1,13 @@
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Foundation::{GetLastError, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject, HBITMAP, HGDIOBJ,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateBitmap,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DeleteDC, DeleteObject, DrawTextW,
+    FF_SWISS, FW_SEMIBOLD, GdiFlush, HBITMAP, HDC, HGDIOBJ, OUT_TT_PRECIS, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -13,6 +16,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::state::{IconSpec, IconTone};
 
+const SUPERSAMPLE: usize = 4;
+
 pub struct OwnedIcon(pub HICON);
 
 impl Drop for OwnedIcon {
@@ -20,6 +25,17 @@ impl Drop for OwnedIcon {
         if !self.0.is_null() {
             unsafe {
                 DestroyIcon(self.0);
+            }
+        }
+    }
+}
+
+struct DcGuard(HDC);
+impl Drop for DcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                DeleteDC(self.0);
             }
         }
     }
@@ -65,301 +81,318 @@ fn premultiply_bgra(r: u8, g: u8, b: u8, a: u8) -> u32 {
     (u32::from(a) << 24) | (pr << 16) | (pg << 8) | pb
 }
 
-fn foreground_pixel(tone: IconTone, light_taskbar: bool) -> u32 {
-    let (r, g, b) = if light_taskbar {
+fn monochrome_rgb(light_taskbar: bool) -> (u8, u8, u8) {
+    if light_taskbar {
         (0x1F, 0x23, 0x28)
     } else {
         (0xFF, 0xFF, 0xFF)
-    };
-    let alpha = match tone {
-        IconTone::Muted => 170,
-        _ => 255,
-    };
-    premultiply_bgra(r, g, b, alpha)
-}
-
-struct Glyph {
-    width: usize,
-    rows: &'static [&'static [u8]],
-}
-
-// Crisp 5x11 sans-serif digits matching Windows 11 taskbar clock weight and height.
-fn glyph_5x11(ch: char) -> Glyph {
-    match ch {
-        '0' => Glyph {
-            width: 5,
-            rows: &[
-                b".###.", b"#...#", b"#...#", b"#...#", b"#...#", b"#...#", b"#...#", b"#...#",
-                b"#...#", b"#...#", b".###.",
-            ],
-        },
-        '1' => Glyph {
-            width: 4,
-            rows: &[
-                b"..#.", b".##.", b"#.#.", b"..#.", b"..#.", b"..#.", b"..#.", b"..#.", b"..#.",
-                b"..#.", b"..#.",
-            ],
-        },
-        '2' => Glyph {
-            width: 5,
-            rows: &[
-                b".###.", b"#...#", b"....#", b"....#", b"...#.", b"..#..", b".#...", b"#....",
-                b"#....", b"#....", b"#####",
-            ],
-        },
-        '3' => Glyph {
-            width: 5,
-            rows: &[
-                b".###.", b"#...#", b"....#", b"....#", b"..##.", b"....#", b"....#", b"....#",
-                b"....#", b"#...#", b".###.",
-            ],
-        },
-        '4' => Glyph {
-            width: 5,
-            rows: &[
-                b"...#.", b"..##.", b".#.#.", b"#..#.", b"#..#.", b"#..#.", b"#####", b"...#.",
-                b"...#.", b"...#.", b"...#.",
-            ],
-        },
-        '5' => Glyph {
-            width: 5,
-            rows: &[
-                b"#####", b"#....", b"#....", b"#....", b"####.", b"....#", b"....#", b"....#",
-                b"....#", b"#...#", b".###.",
-            ],
-        },
-        '6' => Glyph {
-            width: 5,
-            rows: &[
-                b".###.", b"#...#", b"#....", b"#....", b"####.", b"#...#", b"#...#", b"#...#",
-                b"#...#", b"#...#", b".###.",
-            ],
-        },
-        '7' => Glyph {
-            width: 5,
-            rows: &[
-                b"#####", b"....#", b"....#", b"...#.", b"...#.", b"..#..", b"..#..", b".#...",
-                b".#...", b".#...", b".#...",
-            ],
-        },
-        '8' => Glyph {
-            width: 5,
-            rows: &[
-                b".###.", b"#...#", b"#...#", b"#...#", b".###.", b"#...#", b"#...#", b"#...#",
-                b"#...#", b"#...#", b".###.",
-            ],
-        },
-        '9' => Glyph {
-            width: 5,
-            rows: &[
-                b".###.", b"#...#", b"#...#", b"#...#", b".####", b"....#", b"....#", b"....#",
-                b"....#", b"#...#", b".###.",
-            ],
-        },
-        _ => Glyph {
-            width: 5,
-            rows: &[
-                b".....", b".....", b".....", b".....", b".....", b"#####", b".....", b".....",
-                b".....", b".....", b".....",
-            ],
-        },
     }
 }
 
-// Crisp 4x10 digits for charging (2 digits + side lightning bolt) and non-charging "100".
-fn glyph_4x10(ch: char) -> Glyph {
-    match ch {
-        '0' => Glyph {
-            width: 4,
-            rows: &[
-                b".##.", b"#..#", b"#..#", b"#..#", b"#..#", b"#..#", b"#..#", b"#..#", b"#..#",
-                b".##.",
-            ],
-        },
-        '1' => Glyph {
-            width: 3,
-            rows: &[
-                b"..#", b".##", b"#.#", b"..#", b"..#", b"..#", b"..#", b"..#", b"..#", b"..#",
-            ],
-        },
-        '2' => Glyph {
-            width: 4,
-            rows: &[
-                b".##.", b"#..#", b"...#", b"...#", b"..#.", b".#..", b"#...", b"#...", b"#...",
-                b"####",
-            ],
-        },
-        '3' => Glyph {
-            width: 4,
-            rows: &[
-                b"###.", b"...#", b"...#", b"...#", b".##.", b"...#", b"...#", b"...#", b"...#",
-                b"###.",
-            ],
-        },
-        '4' => Glyph {
-            width: 4,
-            rows: &[
-                b"#..#", b"#..#", b"#..#", b"#..#", b"####", b"...#", b"...#", b"...#", b"...#",
-                b"...#",
-            ],
-        },
-        '5' => Glyph {
-            width: 4,
-            rows: &[
-                b"####", b"#...", b"#...", b"###.", b"...#", b"...#", b"...#", b"...#", b"#..#",
-                b".##.",
-            ],
-        },
-        '6' => Glyph {
-            width: 4,
-            rows: &[
-                b".##.", b"#...", b"#...", b"###.", b"#..#", b"#..#", b"#..#", b"#..#", b"#..#",
-                b".##.",
-            ],
-        },
-        '7' => Glyph {
-            width: 4,
-            rows: &[
-                b"####", b"...#", b"...#", b"..#.", b"..#.", b".#..", b".#..", b".#..", b".#..",
-                b".#..",
-            ],
-        },
-        '8' => Glyph {
-            width: 4,
-            rows: &[
-                b".##.", b"#..#", b"#..#", b"#..#", b".##.", b"#..#", b"#..#", b"#..#", b"#..#",
-                b".##.",
-            ],
-        },
-        '9' => Glyph {
-            width: 4,
-            rows: &[
-                b".##.", b"#..#", b"#..#", b"#..#", b".###", b"...#", b"...#", b"...#", b"#..#",
-                b".##.",
-            ],
-        },
-        _ => Glyph {
-            width: 4,
-            rows: &[
-                b"....", b"....", b"....", b"....", b"####", b"....", b"....", b"....", b"....",
-                b"....",
-            ],
-        },
-    }
-}
-
-// Compact 3x10 digits used only for 3-digit charging ("100" + bolt).
-fn glyph_compact_3x10(ch: char) -> Glyph {
-    match ch {
-        '1' => Glyph {
-            width: 2,
-            rows: &[
-                b".#", b"##", b".#", b".#", b".#", b".#", b".#", b".#", b".#", b".#",
-            ],
-        },
-        '0' => Glyph {
-            width: 3,
-            rows: &[
-                b".#.", b"#.#", b"#.#", b"#.#", b"#.#", b"#.#", b"#.#", b"#.#", b"#.#", b".#.",
-            ],
-        },
-        other => glyph_4x10(other),
-    }
-}
-
-const BOLT_4X9: [&[u8; 4]; 9] = [
-    b"..#.", b".##.", b".#..", b"####", b".###", b"..#.", b".##.", b".#..", b"#...",
-];
-
-pub fn render_grid_16(spec: &IconSpec, light_taskbar: bool) -> [u32; 256] {
-    let mut grid = [0u32; 256];
-    let fg = foreground_pixel(spec.tone, light_taskbar);
-    let chars: Vec<char> = spec.text.chars().collect();
-    let charging = spec.charging_bar;
-
-    let (glyphs, gap, height, mut bolt_gap): (Vec<Glyph>, usize, usize, usize) =
-        if chars.len() >= 3 && charging {
-            (chars.into_iter().map(glyph_compact_3x10).collect(), 1, 10, 1)
-        } else if chars.len() >= 3 {
-            (chars.into_iter().map(glyph_4x10).collect(), 1, 10, 0)
-        } else if charging {
-            (chars.into_iter().map(glyph_4x10).collect(), 1, 10, 2)
-        } else {
-            (chars.into_iter().map(glyph_5x11).collect(), 2, 11, 0)
-        };
-
-    let digits_w: usize = glyphs.iter().map(|g| g.width).sum::<usize>()
-        + gap * glyphs.len().saturating_sub(1);
-    let bolt_w = if charging { 4 } else { 0 };
-    let mut total_w = digits_w + if charging { bolt_gap + bolt_w } else { 0 };
-    if total_w > 16 && charging {
-        bolt_gap = 1;
-        total_w = digits_w + bolt_gap + bolt_w;
-    }
-
-    let start_x = 16usize.saturating_sub(total_w) / 2;
-    let start_y = (16usize.saturating_sub(height)) / 2;
-
-    let mut cx = start_x;
-    for g in &glyphs {
-        for (gy, row) in g.rows.iter().enumerate() {
-            let py = start_y + gy;
-            if py >= 16 {
-                continue;
-            }
-            for (gx, &cell) in row.iter().enumerate() {
-                let px = cx + gx;
-                if cell == b'#' && px < 16 {
-                    grid[py * 16 + px] = fg;
-                }
-            }
-        }
-        cx += g.width + gap;
-    }
-
-    if charging {
-        let bx = start_x + digits_w + bolt_gap;
-        let by = (16 - BOLT_4X9.len()) / 2;
-        for (gy, row) in BOLT_4X9.iter().enumerate() {
-            for (gx, &cell) in row.iter().enumerate() {
-                let px = bx + gx;
-                let py = by + gy;
-                if cell == b'#' && px < 16 && py < 16 {
-                    grid[py * 16 + px] = fg;
-                }
-            }
-        }
-    }
-
-    grid
-}
-
-fn blit_grid_16_scaled(src: &[u32; 256], dst: &mut [u32], width: usize, height: usize) {
-    if width == 16 && height == 16 {
-        dst.copy_from_slice(src);
-        return;
-    }
-    for y in 0..height {
-        let sy = (y * 16) / height;
-        for x in 0..width {
-            let sx = (x * 16) / width;
-            dst[y * width + x] = src[sy * 16 + sx];
-        }
-    }
-}
-
-pub fn render_icon(spec: &IconSpec, light_taskbar: bool) -> Result<OwnedIcon, u32> {
-    let grid = render_grid_16(spec, light_taskbar);
-
+fn rasterize_text_luma(text: &str, sw: usize, sh: usize, font_px: i32) -> Result<Vec<u8>, u32> {
     unsafe {
-        let width = GetSystemMetrics(SM_CXSMICON).max(16);
-        let height = GetSystemMetrics(SM_CYSMICON).max(16);
+        let mem_dc = CreateCompatibleDC(null_mut());
+        if mem_dc.is_null() {
+            return Err(GetLastError().max(1));
+        }
+        let _dc_guard = DcGuard(mem_dc);
 
         let mut bmi: BITMAPINFO = zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height, // Top-down 32-bit BGRA DIB
+            biWidth: sw as i32,
+            biHeight: -(sh as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..zeroed()
+        };
+
+        let mut bits_ptr: *mut core::ffi::c_void = null_mut();
+        let bmp = CreateDIBSection(
+            mem_dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            null_mut(),
+            0,
+        );
+        if bmp.is_null() || bits_ptr.is_null() {
+            return Err(GetLastError().max(1));
+        }
+        let _bmp_guard = GdiObjGuard(bmp);
+
+        let pixel_count = sw * sh;
+        std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, pixel_count);
+
+        let mut face = [0u16; 32];
+        for (dst, src) in face.iter_mut().zip("Segoe UI Semibold".encode_utf16()) {
+            *dst = src;
+        }
+
+        let font = CreateFontW(
+            -font_px,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD as i32,
+            0,
+            0,
+            0,
+            u32::from(DEFAULT_CHARSET),
+            u32::from(OUT_TT_PRECIS),
+            u32::from(CLIP_DEFAULT_PRECIS),
+            u32::from(ANTIALIASED_QUALITY),
+            u32::from(DEFAULT_PITCH | FF_SWISS),
+            face.as_ptr(),
+        );
+        if font.is_null() {
+            return Err(GetLastError().max(1));
+        }
+        let _font_guard = GdiObjGuard(font);
+
+        let old_bmp = SelectObject(mem_dc, bmp);
+        let old_font = SelectObject(mem_dc, font);
+
+        SetBkMode(mem_dc, TRANSPARENT as i32);
+        SetTextColor(mem_dc, 0x00FF_FFFF);
+
+        let mut text_wide: Vec<u16> = text.encode_utf16().collect();
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: sw as i32,
+            bottom: sh as i32,
+        };
+        DrawTextW(
+            mem_dc,
+            text_wide.as_mut_ptr(),
+            text_wide.len() as i32,
+            &mut rect,
+            DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        GdiFlush();
+
+        SelectObject(mem_dc, old_font);
+        SelectObject(mem_dc, old_bmp);
+
+        let src = std::slice::from_raw_parts(bits_ptr.cast::<u32>(), pixel_count);
+        let luma: Vec<u8> = src
+            .iter()
+            .map(|&px| {
+                let b = (px & 0xFF) as u8;
+                let g = ((px >> 8) & 0xFF) as u8;
+                let r = ((px >> 16) & 0xFF) as u8;
+                r.max(g).max(b)
+            })
+            .collect();
+        Ok(luma)
+    }
+}
+
+fn tight_ink_bounds(luma: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+
+    for y in 0..h {
+        let row = &luma[y * w..(y + 1) * w];
+        for (x, &v) in row.iter().enumerate() {
+            if v > 12 {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+
+    if found {
+        Some((min_x, min_y, max_x + 1, max_y + 1))
+    } else {
+        None
+    }
+}
+
+fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let intersects = ((yi > py) != (yj > py))
+            && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn draw_supersampled_bolt(canvas: &mut [u8], sw: usize, sh: usize, x: f32, y: f32, w: f32, h: f32) {
+    let poly = [
+        (x + w * 0.62, y + h * 0.00),
+        (x + w * 0.05, y + h * 0.54),
+        (x + w * 0.46, y + h * 0.54),
+        (x + w * 0.34, y + h * 1.00),
+        (x + w * 0.95, y + h * 0.44),
+        (x + w * 0.54, y + h * 0.44),
+    ];
+
+    let x0 = (x.floor() as isize).max(0) as usize;
+    let y0 = (y.floor() as isize).max(0) as usize;
+    let x1 = ((x + w).ceil() as usize).min(sw);
+    let y1 = ((y + h).ceil() as usize).min(sh);
+
+    for py in y0..y1 {
+        for px in x0..x1 {
+            if point_in_polygon(px as f32 + 0.5, py as f32 + 0.5, &poly) {
+                canvas[py * sw + px] = 255;
+            }
+        }
+    }
+}
+
+fn downsample_4x_and_tint(
+    canvas: &[u8],
+    width: usize,
+    height: usize,
+    tone: IconTone,
+    light_taskbar: bool,
+) -> Vec<u32> {
+    let sw = width * SUPERSAMPLE;
+    let (r, g, b) = monochrome_rgb(light_taskbar);
+    let mut out = vec![0u32; width * height];
+
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = 0u32;
+            for sy in 0..SUPERSAMPLE {
+                let row_off = (y * SUPERSAMPLE + sy) * sw + x * SUPERSAMPLE;
+                for sx in 0..SUPERSAMPLE {
+                    sum += u32::from(canvas[row_off + sx]);
+                }
+            }
+            let avg = ((sum + 8) / 16).min(255) as u8;
+            let alpha = if tone == IconTone::Muted {
+                ((u16::from(avg) * 170 + 127) / 255) as u8
+            } else {
+                avg
+            };
+            if alpha > 0 {
+                out[y * width + x] = premultiply_bgra(r, g, b, alpha);
+            }
+        }
+    }
+    out
+}
+
+pub fn render_rgba(
+    spec: &IconSpec,
+    width: usize,
+    height: usize,
+    light_taskbar: bool,
+) -> Result<Vec<u32>, u32> {
+    let sw = width * SUPERSAMPLE;
+    let sh = height * SUPERSAMPLE;
+    let charging = spec.charging_bar;
+    let char_count = spec.text.chars().count();
+
+    let bolt_w = if charging { (sw * 24) / 100 } else { 0 };
+    let bolt_h = if charging { (sh * 58) / 100 } else { 0 };
+    let bolt_gap = if charging { (sw * 5) / 100 } else { 0 };
+    let max_text_w = sw.saturating_sub(bolt_w + bolt_gap + 2).max(16);
+
+    let mut font_px = match (char_count >= 3, charging) {
+        (true, true) => ((sh * 62) / 100) as i32,
+        (true, false) => ((sh * 72) / 100) as i32,
+        (false, true) => ((sh * 78) / 100) as i32,
+        (false, false) => ((sh * 92) / 100) as i32,
+    };
+
+    let mut chosen_luma = Vec::new();
+    let mut chosen_bounds = None;
+
+    for _ in 0..4 {
+        let luma = rasterize_text_luma(&spec.text, sw, sh, font_px)?;
+        let bounds = tight_ink_bounds(&luma, sw, sh);
+        if let Some((min_x, _min_y, max_x, _max_y)) = bounds {
+            let ink_w = max_x - min_x;
+            chosen_luma = luma;
+            chosen_bounds = bounds;
+            if ink_w <= max_text_w || font_px <= 20 {
+                break;
+            }
+            let scaled = (font_px as usize * max_text_w) / ink_w;
+            font_px = (scaled as i32).min(font_px - 2).max(20);
+        } else {
+            chosen_luma = luma;
+            chosen_bounds = None;
+            break;
+        }
+    }
+
+    let mut canvas = vec![0u8; sw * sh];
+    if let Some((min_x, min_y, max_x, max_y)) = chosen_bounds {
+        let ink_w = max_x - min_x;
+        let ink_h = max_y - min_y;
+        let total_w = ink_w + if charging { bolt_gap + bolt_w } else { 0 };
+        let dst_x = sw.saturating_sub(total_w) / 2;
+        let dst_y = sh.saturating_sub(ink_h) / 2;
+
+        for ry in 0..ink_h {
+            let ty = dst_y + ry;
+            if ty >= sh {
+                break;
+            }
+            for rx in 0..ink_w {
+                let tx = dst_x + rx;
+                if tx < sw {
+                    canvas[ty * sw + tx] = chosen_luma[(min_y + ry) * sw + (min_x + rx)];
+                }
+            }
+        }
+
+        if charging {
+            let bx = (dst_x + ink_w + bolt_gap) as f32;
+            let by = (sh.saturating_sub(bolt_h) / 2) as f32;
+            draw_supersampled_bolt(&mut canvas, sw, sh, bx, by, bolt_w as f32, bolt_h as f32);
+        }
+    }
+
+    Ok(downsample_4x_and_tint(
+        &canvas,
+        width,
+        height,
+        spec.tone,
+        light_taskbar,
+    ))
+}
+
+pub fn render_grid_16(spec: &IconSpec, light_taskbar: bool) -> [u32; 256] {
+    let mut out = [0u32; 256];
+    if let Ok(pixels) = render_rgba(spec, 16, 16, light_taskbar) {
+        out.copy_from_slice(&pixels[..256]);
+    }
+    out
+}
+
+pub fn render_icon(spec: &IconSpec, light_taskbar: bool) -> Result<OwnedIcon, u32> {
+    unsafe {
+        let width = GetSystemMetrics(SM_CXSMICON).max(16) as usize;
+        let height = GetSystemMetrics(SM_CYSMICON).max(16) as usize;
+        let rendered = render_rgba(spec, width, height, light_taskbar)?;
+
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -380,16 +413,20 @@ pub fn render_icon(spec: &IconSpec, light_taskbar: bool) -> Result<OwnedIcon, u3
         }
         let _color_guard = GdiObjGuard(color_bmp);
 
-        let w = width as usize;
-        let h = height as usize;
         {
-            let pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), w * h);
-            blit_grid_16_scaled(&grid, pixels, w, h);
+            let pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), width * height);
+            pixels.copy_from_slice(&rendered);
         }
 
-        let mask_stride_bytes = w.div_ceil(16) * 2;
-        let mask_bits = vec![0u8; mask_stride_bytes * h];
-        let mask_bmp = CreateBitmap(width, height, 1, 1, mask_bits.as_ptr().cast());
+        let mask_stride_bytes = width.div_ceil(16) * 2;
+        let mask_bits = vec![0u8; mask_stride_bytes * height];
+        let mask_bmp = CreateBitmap(
+            width as i32,
+            height as i32,
+            1,
+            1,
+            mask_bits.as_ptr().cast(),
+        );
         if mask_bmp.is_null() {
             return Err(GetLastError().max(1));
         }
@@ -418,6 +455,14 @@ mod tests {
         GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
     };
 
+    fn is_monochrome_white_premultiplied(px: u32) -> bool {
+        let a = (px >> 24) & 0xFF;
+        let r = (px >> 16) & 0xFF;
+        let g = (px >> 8) & 0xFF;
+        let b = px & 0xFF;
+        r == a && g == a && b == a
+    }
+
     #[test]
     fn renders_monochrome_windows_digits_and_side_charging_bolt_on_16x16_grid() {
         let dark_40 = render_grid_16(
@@ -428,9 +473,16 @@ mod tests {
             },
             false,
         );
-        assert!(dark_40[0..16].iter().all(|&p| p == 0), "top row should be clean");
-        assert!(dark_40.contains(&0xFFFF_FFFF));
-        assert!(dark_40.iter().all(|&p| p == 0 || p == 0xFFFF_FFFF));
+        assert!(dark_40.iter().any(|&p| (p >> 24) >= 200), "digits should be bright");
+        assert!(
+            dark_40.iter().all(|&p| is_monochrome_white_premultiplied(p)),
+            "dark taskbar digits must stay pure monochrome white"
+        );
+        let has_smooth_edge = dark_40.iter().any(|&p| {
+            let a = (p >> 24) & 0xFF;
+            a > 0 && a < 255
+        });
+        assert!(has_smooth_edge, "expected smooth anti-aliased edge pixels");
 
         let dark_15 = render_grid_16(
             &IconSpec {
@@ -440,7 +492,7 @@ mod tests {
             },
             false,
         );
-        assert!(dark_15.iter().all(|&p| p == 0 || p == 0xFFFF_FFFF));
+        assert!(dark_15.iter().all(|&p| is_monochrome_white_premultiplied(p)));
 
         let dark_60_chg = render_grid_16(
             &IconSpec {
@@ -450,8 +502,10 @@ mod tests {
             },
             false,
         );
-        assert!(dark_60_chg.iter().all(|&p| p == 0 || p == 0xFFFF_FFFF));
-        let has_right_bolt = (3..12).any(|y| (11..16).any(|x| dark_60_chg[y * 16 + x] == 0xFFFF_FFFF));
+        assert!(dark_60_chg
+            .iter()
+            .all(|&p| is_monochrome_white_premultiplied(p)));
+        let has_right_bolt = (3..13).any(|y| (12..16).any(|x| (dark_60_chg[y * 16 + x] >> 24) > 100));
         assert!(has_right_bolt, "side lightning bolt missing when charging");
 
         let light_40 = render_grid_16(
@@ -462,8 +516,14 @@ mod tests {
             },
             true,
         );
-        assert!(light_40.contains(&0xFF1F_2328));
-        assert!(light_40.iter().all(|&p| p == 0 || p == 0xFF1F_2328));
+        // Light taskbar pixels must have dark RGB <= alpha * 0x28 / 255
+        assert!(light_40.iter().any(|&p| (p >> 24) >= 200));
+        assert!(light_40.iter().all(|&p| {
+            let r = (p >> 16) & 0xFF;
+            let g = (p >> 8) & 0xFF;
+            let b = p & 0xFF;
+            r <= 0x1F && g <= 0x23 && b <= 0x28
+        }));
     }
 
     #[test]
