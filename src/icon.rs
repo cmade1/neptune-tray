@@ -94,6 +94,43 @@ fn palette_rgb(tone: IconTone, light_taskbar: bool) -> (u8, u8, u8) {
     }
 }
 
+fn premultiply_and_draw_bar(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    rgb: (u8, u8, u8),
+    charging_bar: bool,
+) {
+    let (tr, tg, tb) = rgb;
+    for px in pixels.iter_mut() {
+        let raw = *px;
+        if raw == 0 {
+            continue;
+        }
+        let b_cov = (raw & 0xFF) as u8;
+        let g_cov = ((raw >> 8) & 0xFF) as u8;
+        let r_cov = ((raw >> 16) & 0xFF) as u8;
+        let alpha = r_cov.max(g_cov).max(b_cov);
+
+        let out_b = ((u16::from(tb) * u16::from(alpha) + 127) / 255) as u32;
+        let out_g = ((u16::from(tg) * u16::from(alpha) + 127) / 255) as u32;
+        let out_r = ((u16::from(tr) * u16::from(alpha) + 127) / 255) as u32;
+        *px = (u32::from(alpha) << 24) | (out_r << 16) | (out_g << 8) | out_b;
+    }
+
+    if charging_bar && width > 0 && height > 0 {
+        let bar_pixel =
+            0xFF00_0000 | (u32::from(tr) << 16) | (u32::from(tg) << 8) | u32::from(tb);
+        let bar_h = 2usize.min(height);
+        let x_pad = (width / 8).max(1);
+        for y in (height - bar_h)..height {
+            for x in x_pad..width.saturating_sub(x_pad) {
+                pixels[y * width + x] = bar_pixel;
+            }
+        }
+    }
+}
+
 pub fn render_icon(spec: &IconSpec, light_taskbar: bool) -> Result<OwnedIcon, u32> {
     unsafe {
         let width = GetSystemMetrics(SM_CXSMICON).max(16);
@@ -125,8 +162,7 @@ pub fn render_icon(spec: &IconSpec, light_taskbar: bool) -> Result<OwnedIcon, u3
         let _color_guard = GdiObjGuard(color_bmp);
 
         let pixel_count = (width as usize) * (height as usize);
-        let pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), pixel_count);
-        pixels.fill(0);
+        std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, pixel_count);
 
         let char_count = spec.text.chars().count();
         let font_px = if char_count >= 3 {
@@ -186,38 +222,20 @@ pub fn render_icon(spec: &IconSpec, light_taskbar: bool) -> Result<OwnedIcon, u3
         );
         GdiFlush();
 
-        // Deselect before _font_guard and _color_guard drop so DeleteObject succeeds.
+        // Deselect before _font_guard and _color_guard drop so DeleteObject succeeds,
+        // and construct the exclusive Rust slice only after GDI has finished touching bits_ptr.
         SelectObject(mem_dc, old_font);
         SelectObject(mem_dc, old_bmp);
 
-        let (tr, tg, tb) = palette_rgb(spec.tone, light_taskbar);
-        for px in pixels.iter_mut() {
-            let raw = *px;
-            if raw == 0 {
-                continue;
-            }
-            let b_cov = (raw & 0xFF) as u8;
-            let g_cov = ((raw >> 8) & 0xFF) as u8;
-            let r_cov = ((raw >> 16) & 0xFF) as u8;
-            let alpha = r_cov.max(g_cov).max(b_cov);
-
-            let out_b = ((u16::from(tb) * u16::from(alpha) + 127) / 255) as u32;
-            let out_g = ((u16::from(tg) * u16::from(alpha) + 127) / 255) as u32;
-            let out_r = ((u16::from(tr) * u16::from(alpha) + 127) / 255) as u32;
-            *px = (u32::from(alpha) << 24) | (out_r << 16) | (out_g << 8) | out_b;
-        }
-
-        if spec.charging_bar {
-            let bar_pixel = 0xFF00_0000 | (u32::from(tr) << 16) | (u32::from(tg) << 8) | u32::from(tb);
-            let w = width as usize;
-            let h = height as usize;
-            let bar_h = 2usize.min(h);
-            let x_pad = (w / 8).max(1);
-            for y in (h - bar_h)..h {
-                for x in x_pad..w.saturating_sub(x_pad) {
-                    pixels[y * w + x] = bar_pixel;
-                }
-            }
+        {
+            let pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), pixel_count);
+            premultiply_and_draw_bar(
+                pixels,
+                width as usize,
+                height as usize,
+                palette_rgb(spec.tone, light_taskbar),
+                spec.charging_bar,
+            );
         }
 
         let mask_stride_bytes = ((width as usize).div_ceil(16)) * 2;
@@ -317,5 +335,27 @@ mod tests {
             user_after <= user_before + 8,
             "USER handles leaked: before={user_before}, after={user_after}"
         );
+    }
+
+    #[test]
+    fn premultiplies_coverage_pixels_and_draws_bottom_charging_bar() {
+        let mut pixels = vec![0u32; 8 * 8];
+        // Simulate GDI half-coverage grayscale pixel (0x00808080) at (3, 3)
+        pixels[3 * 8 + 3] = 0x0080_8080;
+        premultiply_and_draw_bar(&mut pixels, 8, 8, (0x40, 0xC0, 0x80), true);
+
+        let tinted = pixels[3 * 8 + 3];
+        let a = (tinted >> 24) & 0xFF;
+        let r = (tinted >> 16) & 0xFF;
+        let g = (tinted >> 8) & 0xFF;
+        let b = tinted & 0xFF;
+        assert_eq!(a, 0x80);
+        assert_eq!(r, 0x20);
+        assert_eq!(g, 0x60);
+        assert_eq!(b, 0x40);
+
+        // Bottom 2 rows (y=6,7), x in 1..7 must have full-alpha bar pixel 0xFF40C080
+        assert_eq!(pixels[7 * 8 + 4], 0xFF40_C080);
+        assert_eq!(pixels[7 * 8], 0);
     }
 }

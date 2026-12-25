@@ -180,49 +180,49 @@ impl AppState {
         }
         self.current_icon = None;
     }
+}
 
-    fn show_context_menu(&self) {
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            let _menu_guard = MenuGuard(menu);
-
-            let status_w = wide_null(&self.current_view.menu_status);
-            let refresh_w = wide_null("Refresh Now");
-            let autostart_w = wide_null("Launch at Windows Startup");
-            let exit_w = wide_null("Exit");
-
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status_w.as_ptr());
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, IDM_REFRESH, refresh_w.as_ptr());
-
-            let autostart_flags = MF_STRING
-                | if autostart::is_enabled() {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-            AppendMenuW(menu, autostart_flags, IDM_AUTOSTART, autostart_w.as_ptr());
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, IDM_EXIT, exit_w.as_ptr());
-
-            let mut pt: POINT = zeroed();
-            GetCursorPos(&mut pt);
-
-            SetForegroundWindow(self.hwnd);
-            TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                null(),
-            );
-            PostMessageW(self.hwnd, WM_NULL, 0, 0);
+fn show_context_menu(hwnd: HWND, menu_status: &str) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
         }
+        let _menu_guard = MenuGuard(menu);
+
+        let status_w = wide_null(menu_status);
+        let refresh_w = wide_null("Refresh Now");
+        let autostart_w = wide_null("Launch at Windows Startup");
+        let exit_w = wide_null("Exit");
+
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status_w.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, IDM_REFRESH, refresh_w.as_ptr());
+
+        let autostart_flags = MF_STRING
+            | if autostart::is_enabled() {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        AppendMenuW(menu, autostart_flags, IDM_AUTOSTART, autostart_w.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, IDM_EXIT, exit_w.as_ptr());
+
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
     }
 }
 
@@ -243,10 +243,10 @@ unsafe extern "system" fn wnd_proc(
                     }
                     return 0;
                 } else if wparam == TIMER_HOTPLUG {
-                    unsafe {
-                        KillTimer(hwnd, TIMER_HOTPLUG);
-                    }
                     if let Ok(mut st) = state_cell.try_borrow_mut() {
+                        unsafe {
+                            KillTimer(hwnd, TIMER_HOTPLUG);
+                        }
                         st.refresh();
                     }
                     return 0;
@@ -272,8 +272,8 @@ unsafe extern "system" fn wnd_proc(
                     }
                     return 0;
                 } else if event == WM_RBUTTONUP {
-                    if let Ok(st) = state_cell.try_borrow() {
-                        st.show_context_menu();
+                    if let Some((menu_hwnd, menu_status)) = snapshot_menu_context(state_cell) {
+                        show_context_menu(menu_hwnd, &menu_status);
                     }
                     return 0;
                 }
@@ -427,6 +427,11 @@ pub fn run_tray_app() -> Result<(), u32> {
     }
 }
 
+fn snapshot_menu_context(state_cell: &RefCell<AppState>) -> Option<(HWND, String)> {
+    let st = state_cell.try_borrow().ok()?;
+    Some((st.hwnd, st.current_view.menu_status.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,5 +451,24 @@ mod tests {
         assert_eq!(small[0], u16::from(b'A'));
         assert_eq!(small[1], u16::from(b'B'));
         assert_eq!(small[2], 0);
+    }
+
+    #[test]
+    fn menu_snapshot_releases_refcell_borrow_before_modal_menu_pump() {
+        let status = HeadsetStatus::Disconnected;
+        let cell = RefCell::new(AppState {
+            hwnd: null_mut(),
+            taskbar_created_msg: 0,
+            icon_added: false,
+            current_icon: None,
+            current_status: status,
+            current_view: build_tray_view(&status),
+            low_battery: LowBatteryTracker::new(),
+        });
+
+        let (_hwnd, label) = snapshot_menu_context(&cell).expect("should snapshot");
+        assert_eq!(label, "ATK Neptune N9 V2 Ultimate: Disconnected");
+        // While modal TrackPopupMenu would be open using `label`, mutable borrow must succeed for timers/hotplug.
+        assert!(cell.try_borrow_mut().is_ok());
     }
 }

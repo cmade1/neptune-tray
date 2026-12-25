@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSin
 
 use crate::protocol::{
     ConnectionMode, HeadsetStatus, REPORT_LEN, USAGE_BATTERY, USAGE_PAGE_BATTERY, VID_ATK,
-    build_battery_query, mode_for_pid, parse_battery_response, select_preferred_status,
+    build_battery_query, mode_for_pid, parse_battery_response,
 };
 
 const IO_TIMEOUT_MS: u32 = 1000;
@@ -85,9 +85,9 @@ struct CandidateDevice {
 }
 
 pub fn query_headset() -> HeadsetStatus {
-    let snapshots = probe_all_interfaces();
-    let statuses: Vec<HeadsetStatus> = snapshots.iter().map(|s| s.status).collect();
-    select_preferred_status(&statuses)
+    let mut candidates = enumerate_candidates();
+    candidates.sort_by_key(|c| c.mode);
+    query_ordered_candidates(&candidates, |candidate| probe_candidate(candidate).status)
 }
 
 pub fn probe_all_interfaces() -> Vec<ProbeSnapshot> {
@@ -208,9 +208,11 @@ unsafe fn get_interface_path(
         return None;
     }
 
-    let u16_len = (required_bytes as usize).div_ceil(2) + 2;
-    let mut raw_buf = vec![0u16; u16_len];
-    let detail_ptr = raw_buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+    let word_len = (required_bytes as usize).div_ceil(size_of::<u32>()) + 1;
+    let mut raw_words = vec![0u32; word_len];
+    let detail_ptr = raw_words
+        .as_mut_ptr()
+        .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
     unsafe {
         (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
         if SetupDiGetDeviceInterfaceDetailW(
@@ -224,15 +226,8 @@ unsafe fn get_interface_path(
         {
             return None;
         }
-
-        let path_ptr = (*detail_ptr).DevicePath.as_ptr();
-        let mut len = 0usize;
-        while *path_ptr.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(path_ptr, len + 1);
-        Some(slice.to_vec())
     }
+    extract_detail_device_path(&raw_words, required_bytes as usize)
 }
 
 fn path_contains_atk_vid(path_wide: &[u16]) -> bool {
@@ -420,5 +415,136 @@ fn probe_candidate(candidate: &CandidateDevice) -> ProbeSnapshot {
             raw_bytes: None,
             status: HeadsetStatus::Offline(candidate.mode),
         }
+    }
+}
+
+fn extract_detail_device_path(raw_words: &[u32], required_bytes: usize) -> Option<Vec<u16>> {
+    let path_offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+    let total_bytes = std::mem::size_of_val(raw_words);
+    let usable_bytes = required_bytes.min(total_bytes);
+    if usable_bytes < path_offset + size_of::<u16>() {
+        return None;
+    }
+
+    let max_units = (usable_bytes - path_offset) / size_of::<u16>();
+    unsafe {
+        let path_ptr = raw_words
+            .as_ptr()
+            .cast::<u8>()
+            .add(path_offset)
+            .cast::<u16>();
+        let units = std::slice::from_raw_parts(path_ptr, max_units);
+        let nul_pos = units.iter().position(|&c| c == 0)?;
+        Some(units[..=nul_pos].to_vec())
+    }
+}
+
+fn query_ordered_candidates<T, F>(candidates: &[T], mut probe: F) -> HeadsetStatus
+where
+    F: FnMut(&T) -> HeadsetStatus,
+{
+    let mut first_offline: Option<ConnectionMode> = None;
+    for candidate in candidates {
+        match probe(candidate) {
+            HeadsetStatus::Connected(reading) => return HeadsetStatus::Connected(reading),
+            HeadsetStatus::Offline(mode) => {
+                if first_offline.is_none() {
+                    first_offline = Some(mode);
+                }
+            }
+            HeadsetStatus::Disconnected => {}
+        }
+    }
+    first_offline
+        .map(HeadsetStatus::Offline)
+        .unwrap_or(HeadsetStatus::Disconnected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{BatteryReading, ChargeState};
+
+    #[test]
+    fn extracts_utf16_device_path_from_aligned_u32_detail_buffer_with_bounds() {
+        let mut words = vec![0u32; 16];
+        words[0] = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+
+        let sample = "\\\\?\\hid#vid_373b&pid_1262";
+        let path_offset_bytes = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+        unsafe {
+            let dst = words
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(path_offset_bytes)
+                .cast::<u16>();
+            for (i, ch) in sample.encode_utf16().enumerate() {
+                *dst.add(i) = ch;
+            }
+            *dst.add(sample.encode_utf16().count()) = 0;
+        }
+
+        let required_bytes = path_offset_bytes + (sample.encode_utf16().count() + 1) * 2;
+        let extracted =
+            extract_detail_device_path(&words, required_bytes).expect("valid detail path");
+        assert_eq!(*extracted.last().unwrap(), 0);
+        assert_eq!(
+            String::from_utf16_lossy(&extracted[..extracted.len() - 1]),
+            sample
+        );
+
+        // Missing NUL terminator within required_bytes must return None rather than reading out of bounds.
+        let mut unterminated = vec![0x0041_0041u32; 8];
+        unterminated[0] = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        assert_eq!(extract_detail_device_path(&unterminated, 16), None);
+    }
+
+    #[test]
+    fn query_short_circuits_once_wired_returns_connected() {
+        let candidates = [ConnectionMode::Wired, ConnectionMode::Dongle];
+        let mut calls = 0usize;
+
+        let res = query_ordered_candidates(&candidates, |&mode| {
+            calls += 1;
+            HeadsetStatus::Connected(BatteryReading {
+                level: 65,
+                state: ChargeState::Charging,
+                mode,
+                raw_state: 0x03,
+            })
+        });
+
+        assert_eq!(calls, 1, "must not probe dongle after wired connected");
+        assert!(matches!(
+            res,
+            HeadsetStatus::Connected(BatteryReading {
+                mode: ConnectionMode::Wired,
+                ..
+            })
+        ));
+
+        // When wired is Offline, must fall through and probe Dongle.
+        let mut fallback_calls = 0usize;
+        let res2 = query_ordered_candidates(&candidates, |&mode| {
+            fallback_calls += 1;
+            if mode == ConnectionMode::Wired {
+                HeadsetStatus::Offline(ConnectionMode::Wired)
+            } else {
+                HeadsetStatus::Connected(BatteryReading {
+                    level: 40,
+                    state: ChargeState::Discharging,
+                    mode: ConnectionMode::Dongle,
+                    raw_state: 0x02,
+                })
+            }
+        });
+        assert_eq!(fallback_calls, 2);
+        assert!(matches!(
+            res2,
+            HeadsetStatus::Connected(BatteryReading {
+                mode: ConnectionMode::Dongle,
+                ..
+            })
+        ));
     }
 }
