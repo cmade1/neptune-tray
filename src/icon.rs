@@ -16,8 +16,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::state::{IconSpec, IconTone};
 
-const SUPERSAMPLE: usize = 4;
-
 pub struct OwnedIcon(pub HICON);
 
 impl Drop for OwnedIcon {
@@ -89,7 +87,30 @@ fn monochrome_rgb(light_taskbar: bool) -> (u8, u8, u8) {
     }
 }
 
-fn rasterize_text_luma(text: &str, sw: usize, sh: usize, font_px: i32) -> Result<Vec<u8>, u32> {
+// DirectWrite-style text contrast curve: boosts white anti-aliased strokes on dark taskbars
+// so thin stems match the crisp visual brightness of Windows 11 system icons.
+fn contrast_alpha(lum: u8, tone: IconTone, light_taskbar: bool) -> u8 {
+    if lum == 0 {
+        return 0;
+    }
+    let gamma = if light_taskbar { 0.78f32 } else { 0.52f32 };
+    let boosted = ((f32::from(lum) / 255.0).powf(gamma) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    if tone == IconTone::Muted {
+        ((u16::from(boosted) * 170 + 127) / 255) as u8
+    } else {
+        boosted
+    }
+}
+
+fn rasterize_hinted_text(
+    text: &str,
+    face_name: &str,
+    work_w: usize,
+    work_h: usize,
+    font_px: i32,
+) -> Result<Vec<u8>, u32> {
     unsafe {
         let mem_dc = CreateCompatibleDC(null_mut());
         if mem_dc.is_null() {
@@ -100,8 +121,8 @@ fn rasterize_text_luma(text: &str, sw: usize, sh: usize, font_px: i32) -> Result
         let mut bmi: BITMAPINFO = zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: sw as i32,
-            biHeight: -(sh as i32),
+            biWidth: work_w as i32,
+            biHeight: -(work_h as i32),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -122,11 +143,11 @@ fn rasterize_text_luma(text: &str, sw: usize, sh: usize, font_px: i32) -> Result
         }
         let _bmp_guard = GdiObjGuard(bmp);
 
-        let pixel_count = sw * sh;
+        let pixel_count = work_w * work_h;
         std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, pixel_count);
 
         let mut face = [0u16; 32];
-        for (dst, src) in face.iter_mut().zip("Segoe UI Semibold".encode_utf16()) {
+        for (dst, src) in face.iter_mut().zip(face_name.encode_utf16()) {
             *dst = src;
         }
 
@@ -159,10 +180,10 @@ fn rasterize_text_luma(text: &str, sw: usize, sh: usize, font_px: i32) -> Result
 
         let mut text_wide: Vec<u16> = text.encode_utf16().collect();
         let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: sw as i32,
-            bottom: sh as i32,
+            left: 2,
+            top: 2,
+            right: work_w as i32,
+            bottom: work_h as i32,
         };
         DrawTextW(
             mem_dc,
@@ -200,7 +221,7 @@ fn tight_ink_bounds(luma: &[u8], w: usize, h: usize) -> Option<(usize, usize, us
     for y in 0..h {
         let row = &luma[y * w..(y + 1) * w];
         for (x, &v) in row.iter().enumerate() {
-            if v > 12 {
+            if v > 18 {
                 found = true;
                 min_x = min_x.min(x);
                 min_y = min_y.min(y);
@@ -224,8 +245,8 @@ fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
     for i in 0..n {
         let (xi, yi) = poly[i];
         let (xj, yj) = poly[j];
-        let intersects = ((yi > py) != (yj > py))
-            && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        let intersects =
+            ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
         if intersects {
             inside = !inside;
         }
@@ -234,62 +255,53 @@ fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
     inside
 }
 
-fn draw_supersampled_bolt(canvas: &mut [u8], sw: usize, sh: usize, x: f32, y: f32, w: f32, h: f32) {
-    let poly = [
-        (x + w * 0.62, y + h * 0.00),
-        (x + w * 0.05, y + h * 0.54),
-        (x + w * 0.46, y + h * 0.54),
-        (x + w * 0.34, y + h * 1.00),
-        (x + w * 0.95, y + h * 0.44),
-        (x + w * 0.54, y + h * 0.44),
-    ];
-
-    let x0 = (x.floor() as isize).max(0) as usize;
-    let y0 = (y.floor() as isize).max(0) as usize;
-    let x1 = ((x + w).ceil() as usize).min(sw);
-    let y1 = ((y + h).ceil() as usize).min(sh);
-
-    for py in y0..y1 {
-        for px in x0..x1 {
-            if point_in_polygon(px as f32 + 0.5, py as f32 + 0.5, &poly) {
-                canvas[py * sw + px] = 255;
-            }
-        }
-    }
-}
-
-fn downsample_4x_and_tint(
-    canvas: &[u8],
+fn draw_smooth_bolt(
+    out_luma: &mut [u8],
     width: usize,
     height: usize,
-    tone: IconTone,
-    light_taskbar: bool,
-) -> Vec<u32> {
-    let sw = width * SUPERSAMPLE;
-    let (r, g, b) = monochrome_rgb(light_taskbar);
-    let mut out = vec![0u32; width * height];
+    bx: usize,
+    by: usize,
+    bw: usize,
+    bh: usize,
+) {
+    const SS: usize = 4;
+    let sw = (bw * SS) as f32;
+    let sh = (bh * SS) as f32;
+    let poly = [
+        (sw * 0.62, sh * 0.00),
+        (sw * 0.06, sh * 0.53),
+        (sw * 0.48, sh * 0.53),
+        (sw * 0.32, sh * 1.00),
+        (sw * 0.94, sh * 0.43),
+        (sw * 0.52, sh * 0.43),
+    ];
 
-    for y in 0..height {
-        for x in 0..width {
-            let mut sum = 0u32;
-            for sy in 0..SUPERSAMPLE {
-                let row_off = (y * SUPERSAMPLE + sy) * sw + x * SUPERSAMPLE;
-                for sx in 0..SUPERSAMPLE {
-                    sum += u32::from(canvas[row_off + sx]);
+    for y in 0..bh {
+        let ty = by + y;
+        if ty >= height {
+            break;
+        }
+        for x in 0..bw {
+            let tx = bx + x;
+            if tx >= width {
+                break;
+            }
+            let mut hits = 0u32;
+            for sy in 0..SS {
+                let py = (y * SS + sy) as f32 + 0.5;
+                for sx in 0..SS {
+                    let px = (x * SS + sx) as f32 + 0.5;
+                    if point_in_polygon(px, py, &poly) {
+                        hits += 1;
+                    }
                 }
             }
-            let avg = ((sum + 8) / 16).min(255) as u8;
-            let alpha = if tone == IconTone::Muted {
-                ((u16::from(avg) * 170 + 127) / 255) as u8
-            } else {
-                avg
-            };
-            if alpha > 0 {
-                out[y * width + x] = premultiply_bgra(r, g, b, alpha);
+            let cov = ((hits * 255 + 8) / 16).min(255) as u8;
+            if cov > out_luma[ty * width + tx] {
+                out_luma[ty * width + tx] = cov;
             }
         }
     }
-    out
 }
 
 pub fn render_rgba(
@@ -298,38 +310,46 @@ pub fn render_rgba(
     height: usize,
     light_taskbar: bool,
 ) -> Result<Vec<u32>, u32> {
-    let sw = width * SUPERSAMPLE;
-    let sh = height * SUPERSAMPLE;
     let charging = spec.charging_bar;
     let char_count = spec.text.chars().count();
 
-    let bolt_w = if charging { (sw * 24) / 100 } else { 0 };
-    let bolt_h = if charging { (sh * 58) / 100 } else { 0 };
-    let bolt_gap = if charging { (sw * 5) / 100 } else { 0 };
-    let max_text_w = sw.saturating_sub(bolt_w + bolt_gap + 2).max(16);
+    // Use native Windows 11 Segoe UI Semibold for 1-2 discharging digits, and Windows's
+    // built-in Bahnschrift SemiBold Condensed when sharing horizontal space with the charging bolt or 3 digits.
+    let face_name = if charging || char_count >= 3 {
+        "Bahnschrift SemiBold Condensed"
+    } else {
+        "Segoe UI Semibold"
+    };
+
+    let bolt_w = if charging { (width / 4).max(4) } else { 0 };
+    let bolt_h = if charging { ((height * 68) / 100).max(10) } else { 0 };
+    let bolt_gap = if charging { (width / 16).max(1) } else { 0 };
+    let max_text_w = width.saturating_sub(bolt_w + bolt_gap).max(8);
+
+    let work_w = (width * 2).max(32);
+    let work_h = (height * 2).max(32);
 
     let mut font_px = match (char_count >= 3, charging) {
-        (true, true) => ((sh * 62) / 100) as i32,
-        (true, false) => ((sh * 72) / 100) as i32,
-        (false, true) => ((sh * 78) / 100) as i32,
-        (false, false) => ((sh * 92) / 100) as i32,
+        (true, true) => ((height * 82) / 100).max(10) as i32,
+        (true, false) => ((height * 90) / 100).max(11) as i32,
+        (false, true) => ((height * 94) / 100).max(12) as i32,
+        (false, false) => ((height * 94) / 100).max(12) as i32,
     };
 
     let mut chosen_luma = Vec::new();
     let mut chosen_bounds = None;
 
-    for _ in 0..4 {
-        let luma = rasterize_text_luma(&spec.text, sw, sh, font_px)?;
-        let bounds = tight_ink_bounds(&luma, sw, sh);
+    for _ in 0..6 {
+        let luma = rasterize_hinted_text(&spec.text, face_name, work_w, work_h, font_px)?;
+        let bounds = tight_ink_bounds(&luma, work_w, work_h);
         if let Some((min_x, _min_y, max_x, _max_y)) = bounds {
             let ink_w = max_x - min_x;
             chosen_luma = luma;
             chosen_bounds = bounds;
-            if ink_w <= max_text_w || font_px <= 20 {
+            if ink_w <= max_text_w || font_px <= 9 {
                 break;
             }
-            let scaled = (font_px as usize * max_text_w) / ink_w;
-            font_px = (scaled as i32).min(font_px - 2).max(20);
+            font_px -= 1;
         } else {
             chosen_luma = luma;
             chosen_bounds = None;
@@ -337,41 +357,44 @@ pub fn render_rgba(
         }
     }
 
-    let mut canvas = vec![0u8; sw * sh];
+    let mut out_luma = vec![0u8; width * height];
     if let Some((min_x, min_y, max_x, max_y)) = chosen_bounds {
-        let ink_w = max_x - min_x;
-        let ink_h = max_y - min_y;
-        let total_w = ink_w + if charging { bolt_gap + bolt_w } else { 0 };
-        let dst_x = sw.saturating_sub(total_w) / 2;
-        let dst_y = sh.saturating_sub(ink_h) / 2;
+        let ink_w = (max_x - min_x).min(max_text_w);
+        let ink_h = (max_y - min_y).min(height);
+        let total_w = (ink_w + if charging { bolt_gap + bolt_w } else { 0 }).min(width);
+        let dst_x = width.saturating_sub(total_w) / 2;
+        let dst_y = height.saturating_sub(ink_h) / 2;
 
         for ry in 0..ink_h {
             let ty = dst_y + ry;
-            if ty >= sh {
-                break;
-            }
             for rx in 0..ink_w {
                 let tx = dst_x + rx;
-                if tx < sw {
-                    canvas[ty * sw + tx] = chosen_luma[(min_y + ry) * sw + (min_x + rx)];
+                if tx < width && ty < height {
+                    out_luma[ty * width + tx] = chosen_luma[(min_y + ry) * work_w + (min_x + rx)];
                 }
             }
         }
 
         if charging {
-            let bx = (dst_x + ink_w + bolt_gap) as f32;
-            let by = (sh.saturating_sub(bolt_h) / 2) as f32;
-            draw_supersampled_bolt(&mut canvas, sw, sh, bx, by, bolt_w as f32, bolt_h as f32);
+            let bx = (dst_x + ink_w + bolt_gap).min(width.saturating_sub(bolt_w));
+            let by = height.saturating_sub(bolt_h) / 2;
+            draw_smooth_bolt(&mut out_luma, width, height, bx, by, bolt_w, bolt_h);
         }
     }
 
-    Ok(downsample_4x_and_tint(
-        &canvas,
-        width,
-        height,
-        spec.tone,
-        light_taskbar,
-    ))
+    let (r, g, b) = monochrome_rgb(light_taskbar);
+    let out: Vec<u32> = out_luma
+        .into_iter()
+        .map(|lum| {
+            let alpha = contrast_alpha(lum, spec.tone, light_taskbar);
+            if alpha == 0 {
+                0
+            } else {
+                premultiply_bgra(r, g, b, alpha)
+            }
+        })
+        .collect();
+    Ok(out)
 }
 
 pub fn render_grid_16(spec: &IconSpec, light_taskbar: bool) -> [u32; 256] {
@@ -473,7 +496,11 @@ mod tests {
             },
             false,
         );
-        assert!(dark_40.iter().any(|&p| (p >> 24) >= 200), "digits should be bright");
+        // Full-brightness stems must hit pure 0xFFFFFFFF (not dimmed gray blur)
+        assert!(
+            dark_40.contains(&0xFFFF_FFFF),
+            "digits must contain full-brightness stems"
+        );
         assert!(
             dark_40.iter().all(|&p| is_monochrome_white_premultiplied(p)),
             "dark taskbar digits must stay pure monochrome white"
@@ -505,7 +532,8 @@ mod tests {
         assert!(dark_60_chg
             .iter()
             .all(|&p| is_monochrome_white_premultiplied(p)));
-        let has_right_bolt = (3..13).any(|y| (12..16).any(|x| (dark_60_chg[y * 16 + x] >> 24) > 100));
+        let has_right_bolt =
+            (2..14).any(|y| (12..16).any(|x| (dark_60_chg[y * 16 + x] >> 24) > 150));
         assert!(has_right_bolt, "side lightning bolt missing when charging");
 
         let light_40 = render_grid_16(
@@ -516,8 +544,7 @@ mod tests {
             },
             true,
         );
-        // Light taskbar pixels must have dark RGB <= alpha * 0x28 / 255
-        assert!(light_40.iter().any(|&p| (p >> 24) >= 200));
+        assert!(light_40.contains(&0xFF1F_2328));
         assert!(light_40.iter().all(|&p| {
             let r = (p >> 16) & 0xFF;
             let g = (p >> 8) & 0xFF;
