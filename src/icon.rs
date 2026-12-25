@@ -1,13 +1,10 @@
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{GetLastError, RECT};
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Graphics::Gdi::{
-    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateBitmap,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
-    DrawTextW, FF_SWISS, FW_BOLD, GdiFlush, HBITMAP, HDC, HGDIOBJ, OUT_TT_PRECIS, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject, HBITMAP, HGDIOBJ,
 };
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -23,17 +20,6 @@ impl Drop for OwnedIcon {
         if !self.0.is_null() {
             unsafe {
                 DestroyIcon(self.0);
-            }
-        }
-    }
-}
-
-struct DcGuard(HDC);
-impl Drop for DcGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                DeleteDC(self.0);
             }
         }
     }
@@ -72,81 +58,224 @@ pub fn is_light_taskbar() -> bool {
     status == 0 && data != 0
 }
 
-fn palette_rgb(tone: IconTone, light_taskbar: bool) -> (u8, u8, u8) {
+fn premultiply_bgra(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    let pr = ((u16::from(r) * u16::from(a) + 127) / 255) as u32;
+    let pg = ((u16::from(g) * u16::from(a) + 127) / 255) as u32;
+    let pb = ((u16::from(b) * u16::from(a) + 127) / 255) as u32;
+    (u32::from(a) << 24) | (pr << 16) | (pg << 8) | pb
+}
+
+struct Palette {
+    text: (u8, u8, u8),
+    arch: (u8, u8, u8, u8),
+}
+
+fn palette(tone: IconTone, light_taskbar: bool) -> Palette {
     match tone {
         IconTone::Normal => {
             if light_taskbar {
-                (0x1F, 0x23, 0x28)
+                Palette {
+                    text: (0x1F, 0x23, 0x28),
+                    arch: (0x3C, 0x44, 0x4E, 195),
+                }
             } else {
-                (0xFF, 0xFF, 0xFF)
+                Palette {
+                    text: (0xFF, 0xFF, 0xFF),
+                    arch: (0xC8, 0xD0, 0xDC, 195),
+                }
             }
         }
         IconTone::Charging => {
             if light_taskbar {
-                (0x1A, 0x7F, 0x37)
+                Palette {
+                    text: (0x0F, 0x7B, 0x0F),
+                    arch: (0x0F, 0x7B, 0x0F, 210),
+                }
             } else {
-                (0x3F, 0xB9, 0x50)
+                Palette {
+                    text: (0x6C, 0xCB, 0x5F),
+                    arch: (0x6C, 0xCB, 0x5F, 210),
+                }
             }
         }
-        IconTone::Low => (0xF5, 0x9E, 0x0B),
-        IconTone::Critical => (0xEF, 0x44, 0x44),
-        IconTone::Muted => (0x8B, 0x94, 0x9E),
+        IconTone::Low => Palette {
+            text: (0xF5, 0x9E, 0x0B),
+            arch: (0xF5, 0x9E, 0x0B, 210),
+        },
+        IconTone::Critical => Palette {
+            text: (0xEF, 0x44, 0x44),
+            arch: (0xEF, 0x44, 0x44, 210),
+        },
+        IconTone::Muted => Palette {
+            text: (0x8B, 0x94, 0x9E),
+            arch: (0x8B, 0x94, 0x9E, 165),
+        },
     }
 }
 
-fn premultiply_and_draw_bar(
-    pixels: &mut [u32],
-    width: usize,
-    height: usize,
-    rgb: (u8, u8, u8),
-    charging_bar: bool,
-) {
-    let (tr, tg, tb) = rgb;
-    for px in pixels.iter_mut() {
-        let raw = *px;
-        if raw == 0 {
-            continue;
-        }
-        let b_cov = (raw & 0xFF) as u8;
-        let g_cov = ((raw >> 8) & 0xFF) as u8;
-        let r_cov = ((raw >> 16) & 0xFF) as u8;
-        let alpha = r_cov.max(g_cov).max(b_cov);
+// Crisp 1px-stroke Windows 11 headphone headband + side earcups across top 7 rows of a 16x16 grid.
+const HEADSET_ARCH_16: [&[u8; 16]; 7] = [
+    b"....########....",
+    b"..##........##..",
+    b".#............#.",
+    b"##............##",
+    b"##............##",
+    b"##............##",
+    b".#............#.",
+];
 
-        let out_b = ((u16::from(tb) * u16::from(alpha) + 127) / 255) as u32;
-        let out_g = ((u16::from(tg) * u16::from(alpha) + 127) / 255) as u32;
-        let out_r = ((u16::from(tr) * u16::from(alpha) + 127) / 255) as u32;
-        *px = (u32::from(alpha) << 24) | (out_r << 16) | (out_g << 8) | out_b;
+struct Glyph {
+    width: usize,
+    rows: [&'static [u8]; 7],
+}
+
+fn glyph_regular(ch: char) -> Glyph {
+    match ch {
+        '0' => Glyph {
+            width: 4,
+            rows: [b".##.", b"#..#", b"#..#", b"#..#", b"#..#", b"#..#", b".##."],
+        },
+        '1' => Glyph {
+            width: 3,
+            rows: [b".#.", b"##.", b".#.", b".#.", b".#.", b".#.", b"###"],
+        },
+        '2' => Glyph {
+            width: 4,
+            rows: [b".##.", b"#..#", b"...#", b"..#.", b".#..", b"#...", b"####"],
+        },
+        '3' => Glyph {
+            width: 4,
+            rows: [b"###.", b"...#", b"...#", b".##.", b"...#", b"...#", b"###."],
+        },
+        '4' => Glyph {
+            width: 4,
+            rows: [b"#..#", b"#..#", b"#..#", b"####", b"...#", b"...#", b"...#"],
+        },
+        '5' => Glyph {
+            width: 4,
+            rows: [b"####", b"#...", b"###.", b"...#", b"...#", b"#..#", b".##."],
+        },
+        '6' => Glyph {
+            width: 4,
+            rows: [b".##.", b"#...", b"###.", b"#..#", b"#..#", b"#..#", b".##."],
+        },
+        '7' => Glyph {
+            width: 4,
+            rows: [b"####", b"...#", b"..#.", b"..#.", b".#..", b".#..", b".#.."],
+        },
+        '8' => Glyph {
+            width: 4,
+            rows: [b".##.", b"#..#", b"#..#", b".##.", b"#..#", b"#..#", b".##."],
+        },
+        '9' => Glyph {
+            width: 4,
+            rows: [b".##.", b"#..#", b"#..#", b".###", b"...#", b"...#", b".##."],
+        },
+        _ => Glyph {
+            width: 3,
+            rows: [b"...", b"...", b"...", b"###", b"...", b"...", b"..."],
+        },
+    }
+}
+
+fn glyph_compact(ch: char) -> Glyph {
+    match ch {
+        '1' => Glyph {
+            width: 2,
+            rows: [b".#", b"##", b".#", b".#", b".#", b".#", b"##"],
+        },
+        '0' => Glyph {
+            width: 3,
+            rows: [b".#.", b"#.#", b"#.#", b"#.#", b"#.#", b"#.#", b".#."],
+        },
+        other => glyph_regular(other),
+    }
+}
+
+pub fn render_grid_16(spec: &IconSpec, light_taskbar: bool) -> [u32; 256] {
+    let mut grid = [0u32; 256];
+    let pal = palette(spec.tone, light_taskbar);
+    let (tr, tg, tb) = pal.text;
+    let (ar, ag, ab, aa) = pal.arch;
+    let arch_px = premultiply_bgra(ar, ag, ab, aa);
+    let digit_px = premultiply_bgra(tr, tg, tb, 255);
+
+    for (y, row) in HEADSET_ARCH_16.iter().enumerate() {
+        for (x, &cell) in row.iter().enumerate() {
+            if cell == b'#' {
+                grid[y * 16 + x] = arch_px;
+            }
+        }
     }
 
-    if charging_bar && width > 0 && height > 0 {
-        let bar_pixel =
-            0xFF00_0000 | (u32::from(tr) << 16) | (u32::from(tg) << 8) | u32::from(tb);
-        let bar_h = 2usize.min(height);
-        let x_pad = (width / 8).max(1);
-        for y in (height - bar_h)..height {
-            for x in x_pad..width.saturating_sub(x_pad) {
-                pixels[y * width + x] = bar_pixel;
+    let chars: Vec<char> = spec.text.chars().collect();
+    let compact = chars.len() >= 3;
+    let glyphs: Vec<Glyph> = chars
+        .into_iter()
+        .map(|c| if compact { glyph_compact(c) } else { glyph_regular(c) })
+        .collect();
+
+    let gap = 1usize;
+    let total_w: usize = glyphs.iter().map(|g| g.width).sum::<usize>()
+        + gap * glyphs.len().saturating_sub(1);
+    let start_x = 16usize.saturating_sub(total_w) / 2;
+    let start_y = if spec.charging_bar { 6 } else { 7 };
+
+    let mut cx = start_x;
+    for g in &glyphs {
+        for (gy, row) in g.rows.iter().enumerate() {
+            let py = start_y + gy;
+            if py >= 16 {
+                continue;
             }
+            for (gx, &cell) in row.iter().enumerate() {
+                let px = cx + gx;
+                if cell == b'#' && px < 16 {
+                    grid[py * 16 + px] = digit_px;
+                }
+            }
+        }
+        cx += g.width + gap;
+    }
+
+    if spec.charging_bar {
+        let bar_top = premultiply_bgra(tr, tg, tb, 255);
+        let bar_bot = premultiply_bgra(tr, tg, tb, 160);
+        for x in 3..13 {
+            grid[14 * 16 + x] = bar_top;
+            grid[15 * 16 + x] = bar_bot;
+        }
+    }
+
+    grid
+}
+
+fn blit_grid_16_scaled(src: &[u32; 256], dst: &mut [u32], width: usize, height: usize) {
+    if width == 16 && height == 16 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    for y in 0..height {
+        let sy = (y * 16) / height;
+        for x in 0..width {
+            let sx = (x * 16) / width;
+            dst[y * width + x] = src[sy * 16 + sx];
         }
     }
 }
 
 pub fn render_icon(spec: &IconSpec, light_taskbar: bool) -> Result<OwnedIcon, u32> {
+    let grid = render_grid_16(spec, light_taskbar);
+
     unsafe {
         let width = GetSystemMetrics(SM_CXSMICON).max(16);
         let height = GetSystemMetrics(SM_CYSMICON).max(16);
-
-        let mem_dc = CreateCompatibleDC(null_mut());
-        if mem_dc.is_null() {
-            return Err(GetLastError().max(1));
-        }
-        let _dc_guard = DcGuard(mem_dc);
 
         let mut bmi: BITMAPINFO = zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: width,
-            biHeight: -height, // Top-down DIB
+            biHeight: -height, // Top-down 32-bit BGRA DIB
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -154,92 +283,28 @@ pub fn render_icon(spec: &IconSpec, light_taskbar: bool) -> Result<OwnedIcon, u3
         };
 
         let mut bits_ptr: *mut core::ffi::c_void = null_mut();
-        let color_bmp: HBITMAP =
-            CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, null_mut(), 0);
+        let color_bmp: HBITMAP = CreateDIBSection(
+            null_mut(),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            null_mut(),
+            0,
+        );
         if color_bmp.is_null() || bits_ptr.is_null() {
             return Err(GetLastError().max(1));
         }
         let _color_guard = GdiObjGuard(color_bmp);
 
-        let pixel_count = (width as usize) * (height as usize);
-        std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, pixel_count);
-
-        let char_count = spec.text.chars().count();
-        let font_px = if char_count >= 3 {
-            -((height * 64) / 100).max(9)
-        } else {
-            -((height * 84) / 100).max(11)
-        };
-
-        let mut face = [0u16; 32];
-        for (dst, src) in face.iter_mut().zip("Segoe UI".encode_utf16()) {
-            *dst = src;
-        }
-
-        let font = CreateFontW(
-            font_px,
-            0,
-            0,
-            0,
-            FW_BOLD as i32,
-            0,
-            0,
-            0,
-            u32::from(DEFAULT_CHARSET),
-            u32::from(OUT_TT_PRECIS),
-            u32::from(CLIP_DEFAULT_PRECIS),
-            u32::from(ANTIALIASED_QUALITY),
-            u32::from(DEFAULT_PITCH | FF_SWISS),
-            face.as_ptr(),
-        );
-        if font.is_null() {
-            return Err(GetLastError().max(1));
-        }
-        let _font_guard = GdiObjGuard(font);
-
-        let old_bmp = SelectObject(mem_dc, color_bmp);
-        let old_font = SelectObject(mem_dc, font);
-
-        SetBkMode(mem_dc, TRANSPARENT as i32);
-        // Draw pure white onto black so grayscale intensity equals pixel alpha coverage.
-        SetTextColor(mem_dc, 0x00FF_FFFF);
-
-        let mut text_wide: Vec<u16> = spec.text.encode_utf16().collect();
-        let bottom_inset = if spec.charging_bar { 2 } else { 0 };
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: (height - bottom_inset).max(1),
-        };
-
-        DrawTextW(
-            mem_dc,
-            text_wide.as_mut_ptr(),
-            text_wide.len() as i32,
-            &mut rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        GdiFlush();
-
-        // Deselect before _font_guard and _color_guard drop so DeleteObject succeeds,
-        // and construct the exclusive Rust slice only after GDI has finished touching bits_ptr.
-        SelectObject(mem_dc, old_font);
-        SelectObject(mem_dc, old_bmp);
-
+        let w = width as usize;
+        let h = height as usize;
         {
-            let pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), pixel_count);
-            premultiply_and_draw_bar(
-                pixels,
-                width as usize,
-                height as usize,
-                palette_rgb(spec.tone, light_taskbar),
-                spec.charging_bar,
-            );
+            let pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), w * h);
+            blit_grid_16_scaled(&grid, pixels, w, h);
         }
 
-        let mask_stride_bytes = ((width as usize).div_ceil(16)) * 2;
-        let mask_bits = vec![0u8; mask_stride_bytes * (height as usize)];
+        let mask_stride_bytes = w.div_ceil(16) * 2;
+        let mask_bits = vec![0u8; mask_stride_bytes * h];
         let mask_bmp = CreateBitmap(width, height, 1, 1, mask_bits.as_ptr().cast());
         if mask_bmp.is_null() {
             return Err(GetLastError().max(1));
@@ -268,6 +333,53 @@ mod tests {
     use windows_sys::Win32::System::Threading::{
         GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
     };
+
+    #[test]
+    fn renders_headphone_arch_digits_and_charging_bar_on_16x16_grid() {
+        let dark_40 = render_grid_16(
+            &IconSpec {
+                text: "40".to_string(),
+                tone: IconTone::Normal,
+                charging_bar: false,
+            },
+            false,
+        );
+        assert_ne!(dark_40[4], 0, "top headband arch missing");
+        assert_ne!(dark_40[3 * 16], 0, "left earcup missing");
+        assert!(
+            dark_40[7 * 16..14 * 16].contains(&0xFFFF_FFFF),
+            "pure white digits expected on dark taskbar"
+        );
+        assert_eq!(dark_40[14 * 16 + 8], 0);
+
+        let light_40 = render_grid_16(
+            &IconSpec {
+                text: "40".to_string(),
+                tone: IconTone::Normal,
+                charging_bar: false,
+            },
+            true,
+        );
+        assert!(
+            light_40[7 * 16..14 * 16].contains(&0xFF1F_2328),
+            "dark charcoal digits expected on light taskbar"
+        );
+
+        let charging_100 = render_grid_16(
+            &IconSpec {
+                text: "100".to_string(),
+                tone: IconTone::Charging,
+                charging_bar: true,
+            },
+            false,
+        );
+        assert_ne!(charging_100[14 * 16 + 8], 0, "charging bar missing");
+        assert!(
+            charging_100[6 * 16..13 * 16]
+                .iter()
+                .any(|&p| (p >> 24) == 0xFF)
+        );
+    }
 
     #[test]
     fn renders_valid_icons_for_all_tones_themes_and_label_lengths() {
@@ -325,8 +437,6 @@ mod tests {
         let gdi_after = unsafe { GetGuiResources(proc, GR_GDIOBJECTS) };
         let user_after = unsafe { GetGuiResources(proc, GR_USEROBJECTS) };
 
-        // GetGuiResources is process-wide and sibling tests run concurrently in threads;
-        // any real per-render leak over 200 iterations would grow by >= 200 handles.
         assert!(
             gdi_after <= gdi_before + 8,
             "GDI handles leaked: before={gdi_before}, after={gdi_after}"
@@ -335,27 +445,5 @@ mod tests {
             user_after <= user_before + 8,
             "USER handles leaked: before={user_before}, after={user_after}"
         );
-    }
-
-    #[test]
-    fn premultiplies_coverage_pixels_and_draws_bottom_charging_bar() {
-        let mut pixels = vec![0u32; 8 * 8];
-        // Simulate GDI half-coverage grayscale pixel (0x00808080) at (3, 3)
-        pixels[3 * 8 + 3] = 0x0080_8080;
-        premultiply_and_draw_bar(&mut pixels, 8, 8, (0x40, 0xC0, 0x80), true);
-
-        let tinted = pixels[3 * 8 + 3];
-        let a = (tinted >> 24) & 0xFF;
-        let r = (tinted >> 16) & 0xFF;
-        let g = (tinted >> 8) & 0xFF;
-        let b = tinted & 0xFF;
-        assert_eq!(a, 0x80);
-        assert_eq!(r, 0x20);
-        assert_eq!(g, 0x60);
-        assert_eq!(b, 0x40);
-
-        // Bottom 2 rows (y=6,7), x in 1..7 must have full-alpha bar pixel 0xFF40C080
-        assert_eq!(pixels[7 * 8 + 4], 0xFF40_C080);
-        assert_eq!(pixels[7 * 8], 0);
     }
 }

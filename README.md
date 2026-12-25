@@ -6,7 +6,7 @@ ATK's configuration tool runs in a Chromium browser tab over WebHID. `neptune-tr
 
 ## What it does
 
-- Displays the numeric battery percentage (`0`-`100`, or `--` when powered off) as a DPI-aware system tray icon.
+- Displays a Windows 11-style headset silhouette with the live numeric battery percentage (`1`-`100`, or `--` when powered off) in the system tray.
 - Reads battery telemetry over both the **2.4 GHz USB dongle** and a direct **USB-C cable** connection. When both are plugged in, it prefers the wired interface and falls back to the dongle if needed.
 - Opens the HID device in shared overlapped mode only for the duration of each poll (< 1 second every 30 seconds) and closes the handle right after, leaving the device free when you open ATK Web Hub for EQ changes.
 - Refreshes within 600 ms when you plug or unplug the USB-C cable or receiver (`WM_DEVICECHANGE`).
@@ -45,6 +45,12 @@ Requires Windows 10/11 and the Rust `x86_64-pc-windows-msvc` toolchain (Rustup +
 ```powershell
 cargo build --release
 .\target\release\neptune-tray.exe
+```
+
+To install `neptune-tray.exe` into `%LOCALAPPDATA%\NeptuneTray`, enable Windows startup, create Desktop and Start Menu shortcuts, and launch it immediately:
+
+```powershell
+.\install.ps1
 ```
 
 Right-click the tray icon to refresh manually, toggle **Launch at Windows Startup** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\NeptuneTray`), or exit. Left-click refreshes the reading immediately.

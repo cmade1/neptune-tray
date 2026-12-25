@@ -1,0 +1,78 @@
+param(
+    [switch]$SkipBuild,
+    [switch]$NoAutoStart,
+    [switch]$NoDesktopShortcut
+)
+
+$ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$installDir = Join-Path $env:LOCALAPPDATA "NeptuneTray"
+$installedExe = Join-Path $installDir "neptune-tray.exe"
+$builtExe = Join-Path $repoRoot "target\release\neptune-tray.exe"
+
+if (-not $SkipBuild) {
+    Push-Location $repoRoot
+    try {
+        cargo build --release
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
+if (-not (Test-Path $builtExe)) {
+    throw "Release binary not found at $builtExe"
+}
+
+Stop-Process -Name "neptune-tray" -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+
+New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+Copy-Item -Path $builtExe -Destination $installedExe -Force
+
+if (-not $NoAutoStart) {
+    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "NeptuneTray" -Value "`"$installedExe`"" -Type String
+}
+
+$wsh = New-Object -ComObject WScript.Shell
+
+$startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+$startShortcut = $wsh.CreateShortcut((Join-Path $startMenuDir "Neptune Tray.lnk"))
+$startShortcut.TargetPath = $installedExe
+$startShortcut.WorkingDirectory = $installDir
+$startShortcut.IconLocation = "$installedExe,0"
+$startShortcut.Description = "ATK Neptune N9 V2 Ultimate Battery Indicator"
+$startShortcut.Save()
+
+if (-not $NoDesktopShortcut) {
+    $desktopDir = [Environment]::GetFolderPath("Desktop")
+    $deskShortcut = $wsh.CreateShortcut((Join-Path $desktopDir "Neptune Tray.lnk"))
+    $deskShortcut.TargetPath = $installedExe
+    $deskShortcut.WorkingDirectory = $installDir
+    $deskShortcut.IconLocation = "$installedExe,0"
+    $deskShortcut.Description = "ATK Neptune N9 V2 Ultimate Battery Indicator"
+    $deskShortcut.Save()
+}
+
+# Launch independently via WMI so the process outlives any calling shell job object.
+$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine      = "`"$installedExe`""
+    CurrentDirectory = $installDir
+}
+if ($res.ReturnValue -ne 0) {
+    Start-Process -FilePath $installedExe -WorkingDirectory $installDir
+}
+
+# Wait briefly for Explorer to register NotifyIconSettings, then pin icon on Windows 11 taskbar.
+Start-Sleep -Seconds 2
+Get-ChildItem "HKCU:\Control Panel\NotifyIconSettings" -ErrorAction SilentlyContinue | ForEach-Object {
+    $props = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+    if ($props.ExecutablePath -eq $installedExe) {
+        Set-ItemProperty -Path $_.PSPath -Name "IsPromoted" -Value 1 -Type DWord -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Output "Installed Neptune Tray to $installedExe"
