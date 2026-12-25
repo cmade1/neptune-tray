@@ -2,8 +2,12 @@
 name = "neptune-tray"
 version = "0.1.0"
 edition = "2024"
-description = "Lightweight Windows system tray battery indicator for ATK Neptune wireless headsets"
+description = "Lightweight native Windows 11 taskbar battery widget for ATK Neptune wireless headsets"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/cmade1/neptune-tray"
+keywords = ["windows", "taskbar", "hid", "battery", "atk"]
+categories = ["os::windows-apis", "hardware-support"]
 
 [dependencies.windows-sys]
 version = "0.101.0"

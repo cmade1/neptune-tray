@@ -1,24 +1,28 @@
 # neptune-tray
 
-Windows system tray battery indicator for the **ATK Neptune N9 V2 Ultimate** wireless headset.
+[![CI](https://github.com/cmade1/neptune-tray/actions/workflows/ci.yml/badge.svg)](https://github.com/cmade1/neptune-tray/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-ATK's configuration tool runs in a Chromium browser tab over WebHID. `neptune-tray` queries the same USB HID endpoint directly from Windows and draws the live battery percentage in the taskbar notification area, so you can close the browser tab.
+Native Windows 11 taskbar battery indicator in Rust for the **ATK Neptune N9 V2 Ultimate** wireless headset.
 
-## What it does
+ATK's web configurator reads battery status from a Chromium tab over WebHID. `neptune-tray` queries the same USB HID endpoint directly from Windows and renders a compact battery indicator right beside the system tray, so you can keep the browser closed.
 
-- Displays an ATK Hub-style battery indicator right next to the Windows 11 system tray (`[|||||] 100%` with 5 charge bars on battery, and `[⚡] 100%` with a glowing orange bolt while charging).
-- Reads battery telemetry over both the **2.4 GHz USB dongle** and a direct **USB-C cable** connection. When both are plugged in, it prefers the wired interface and falls back to the dongle if needed.
-- Opens the HID device in shared overlapped mode only for the duration of each poll (< 1 second every 30 seconds) and closes the handle right after, leaving the device free when you open ATK Web Hub for EQ changes.
-- Bridges USB-C unplug transitions with fast retries so switching back to the 2.4 GHz dongle never flashes offline.
-- Automatically docks beside the system tray, adapts to light and dark Windows taskbars (`SystemUsesLightTheme`), and hides during fullscreen games or videos.
-- Sends one Windows notification when discharging drops to `20%` or below, and resets once charging starts or battery recovers to `25%`.
-- Restores the tray icon if `explorer.exe` restarts (`TaskbarCreated`) and prevents duplicate instances via a named Win32 mutex.
+![neptune-tray on the Windows 11 taskbar](assets/preview.png)
+
+## Features
+
+- **ATK Hub-style taskbar widget:** Renders a compact `64x28` indicator directly to the right of the `^` overflow chevron (`[|||||] 100%` with 1 to 5 charge bars on battery, and split brackets with an orange charging bolt while plugged into USB-C).
+- **2.4 GHz dongle and USB-C wired support:** Reads both the wireless receiver (`0x373B:0x1262`) and direct USB-C mode (`0x373B:0x1261`), prioritizing wired when both are connected.
+- **Unplug transition smoothing:** Uses fast reconnect retries (`ReconnectHold`) when unplugging USB-C so the 2.4 GHz radio wake-up does not flash offline.
+- **Zero Web Hub lockouts:** Opens the HID interface in shared overlapped mode (`FILE_SHARE_READ | FILE_SHARE_WRITE`) only for each poll (< 1 second every 30 seconds) and closes the handle right after.
+- **Native Windows 11 integration:** Adapts to light and dark taskbars (`SystemUsesLightTheme`), hides during fullscreen games or videos, recovers after `explorer.exe` restarts (`TaskbarCreated`), enforces a single instance, and sends one low-battery Windows notification at `<= 20%` (re-arming on charge or `>= 25%`).
 
 ## Footprint
 
-- Standalone release binary: ~146 KB (`neptune-tray.exe`)
+- Standalone release binary: ~185 KB (`neptune-tray.exe`, with embedded icon and version metadata)
 - Private memory usage: ~1.8 MB
-- Direct Cargo dependencies: `windows-sys` (Win32 FFI bindings only; no GUI runtime or C wrapper library)
+- Idle CPU: 0%
+- Direct Cargo dependencies: `windows-sys` only (no GUI framework, Electron, or C HID wrapper)
 
 ## Supported hardware
 
@@ -27,7 +31,7 @@ ATK's configuration tool runs in a Chromium browser tab over WebHID. `neptune-tr
 | 2.4 GHz wireless dongle | `0x373B` | `0x1262` | Usage Page `0xFF90`, Usage `0x0001` |
 | USB-C wired | `0x373B` | `0x1261` | Usage Page `0xFF90`, Usage `0x0001` |
 
-Other ATK Neptune N9 V2 variants sharing the `0xFF90:0x0001` 64-byte HID protocol (such as `0x373B:0x12D4` N9 V2 Pro or `0x373B:0x12D6` N9 V2 Ultra) can be added in `src/protocol.rs`.
+Other ATK Neptune N9 V2 models using the same `0xFF90:0x0001` 64-byte HID protocol (such as `0x373B:0x12D4` N9 V2 Pro or `0x373B:0x12D6` N9 V2 Ultra) can be added in `src/protocol.rs`.
 
 ## HID protocol reference
 
@@ -35,25 +39,27 @@ Communication uses 64-byte input and output reports on vendor-defined collection
 
 - **Host query (64 bytes):** `55 65 01` followed by `61` zero bytes.
 - **Device response (64 bytes):** `55 65 <level> <state> ...`
-  - `byte[2]` (`<level>`): Battery percentage (`1`..=`100`). `0` or `> 100` (such as `0xFF`) indicates the headset is powered off or out of range while the dongle remains plugged in.
-  - `byte[3]` (`<state>`): `0x02` discharging on battery; `0x00` / `0x01` / `0x03` charging; `0x04` fully charged.
+  - `byte[2]` (`<level>`): Battery percentage (`1`..=`100`). `0` or `> 100` (such as `0xFF`) means the headset is powered off or out of range while the dongle remains plugged in.
+  - `byte[3]` (`<state>`): `0x02` discharging on battery; `0x00`, `0x01`, or `0x03` charging; `0x04` fully charged (treated as `100%`, matching ATK Web Hub when wired firmware leaves `byte[2]` stale).
 
-## Build and run
+## Install and run
 
-Requires Windows 10/11 and the Rust `x86_64-pc-windows-msvc` toolchain (Rustup + MSVC Build Tools).
+### Prebuilt binary
+
+Download `neptune-tray.exe` from the [Releases](https://github.com/cmade1/neptune-tray/releases) page, or build and install locally with `install.ps1`.
+
+### Build from source
+
+Requires Windows 10/11 and the Rust `x86_64-pc-windows-msvc` toolchain (Rustup + MSVC C++ Build Tools and Windows 10/11 SDK).
 
 ```powershell
 cargo build --release
-.\target\release\neptune-tray.exe
+.\install.ps1 -SkipBuild
 ```
 
-To install `neptune-tray.exe` into `%LOCALAPPDATA%\NeptuneTray`, enable Windows startup, create Desktop and Start Menu shortcuts, and launch it immediately:
+`install.ps1` copies `neptune-tray.exe` to `%LOCALAPPDATA%\NeptuneTray`, enables **Launch at Windows Startup** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\NeptuneTray`), creates Desktop and Start Menu shortcuts, promotes the system tray slots, and starts the widget.
 
-```powershell
-.\install.ps1
-```
-
-Right-click the tray icon to refresh manually, toggle **Launch at Windows Startup** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\NeptuneTray`), or exit. Left-click refreshes the reading immediately.
+Right-click the taskbar widget to refresh manually, toggle startup, or exit. Left-click refreshes immediately.
 
 ### CLI diagnostic mode
 
@@ -66,10 +72,10 @@ Pass `--once` to probe all connected `0x373B` battery interfaces, print the raw 
 Example output:
 
 ```text
-Interface Dongle: raw=[55 65 28 02 00 00 00 FF 00 04 00 00 01 03 00 00] -> Connected(BatteryReading { level: 40, state: Discharging, mode: Dongle, raw_state: 2 })
-Resolved status: Connected(BatteryReading { level: 40, state: Discharging, mode: Dongle, raw_state: 2 })
-Tray tooltip:    ATK Neptune N9 V2 Ultimate: 40% (2.4G Dongle)
-Icon text/tone:  40 (Normal)
+Interface Dongle: raw=[55 65 64 02 00 00 00 FF 00 04 00 00 01 03 00 00] -> Connected(BatteryReading { level: 100, state: Discharging, mode: Dongle, raw_state: 2 })
+Resolved status: Connected(BatteryReading { level: 100, state: Discharging, mode: Dongle, raw_state: 2 })
+Tray tooltip:    ATK Neptune N9 V2 Ultimate: 100% (2.4G Dongle)
+Icon text/tone:  100 (Normal)
 ```
 
 ## Development
@@ -77,8 +83,9 @@ Icon text/tone:  40 (Normal)
 ```powershell
 cargo test
 cargo clippy --all-targets -- -D warnings
+cargo build --release
 ```
 
 ## License
 
-MIT
+[MIT](LICENSE)
