@@ -411,9 +411,9 @@ pub fn render_widget_bgra(
         (0xF0, 0xF2, 0xF6)
     };
 
-    // Compact ATK Web Hub proportions matching Windows 11 taskbar clock height (18x10.5 body + 1.8x4.2 nub)
-    let bx = 4.0 * scale;
-    let bw = 18.0 * scale;
+    // Compact ATK Web Hub proportions fitting cleanly inside 64x28 (2 x 32px Windows 11 tray slots)
+    let bx = 3.0 * scale;
+    let bw = 17.5 * scale;
     let bh = 10.5 * scale;
     let by = (height as f32 - bh) * 0.5;
     let half_stroke = 0.72 * scale;
@@ -584,7 +584,7 @@ pub fn render_widget_bgra(
     if let Some((min_x, min_y, max_x, max_y)) = tight_ink_bounds(&luma, work_w, work_h) {
         let ink_w = max_x - min_x;
         let ink_h = max_y - min_y;
-        let dst_x = (nub_x + nub_w + 4.5 * scale).round() as usize;
+        let dst_x = (nub_x + nub_w + 4.0 * scale).round() as usize;
         let dst_y = height.saturating_sub(ink_h) / 2;
         let text_tone = if offline { IconTone::Muted } else { IconTone::Normal };
 
@@ -717,6 +717,58 @@ pub fn render_grid_16(spec: &IconSpec, light_taskbar: bool) -> [u32; 256] {
         out.copy_from_slice(&pixels[..256]);
     }
     out
+}
+
+pub fn render_transparent_icon() -> Result<OwnedIcon, u32> {
+    unsafe {
+        let width = 16i32;
+        let height = 16i32;
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..zeroed()
+        };
+
+        let mut bits_ptr: *mut core::ffi::c_void = null_mut();
+        let color_bmp: HBITMAP = CreateDIBSection(
+            null_mut(),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            null_mut(),
+            0,
+        );
+        if color_bmp.is_null() || bits_ptr.is_null() {
+            return Err(GetLastError().max(1));
+        }
+        let _color_guard = GdiObjGuard(color_bmp);
+        std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, (width * height) as usize);
+
+        let mask_bits = [0xFFu8; 32];
+        let mask_bmp = CreateBitmap(width, height, 1, 1, mask_bits.as_ptr().cast());
+        if mask_bmp.is_null() {
+            return Err(GetLastError().max(1));
+        }
+        let _mask_guard = GdiObjGuard(mask_bmp);
+
+        let icon_info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let hicon = CreateIconIndirect(&icon_info);
+        if hicon.is_null() {
+            return Err(GetLastError().max(1));
+        }
+        Ok(OwnedIcon(hicon))
+    }
 }
 
 pub fn render_icon(spec: &IconSpec, light_taskbar: bool) -> Result<OwnedIcon, u32> {

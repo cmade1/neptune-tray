@@ -66,13 +66,28 @@ if ($res.ReturnValue -ne 0) {
     Start-Process -FilePath $installedExe -WorkingDirectory $installDir
 }
 
-# Wait briefly for Explorer to register NotifyIconSettings, then pin icon on Windows 11 taskbar.
+# Wait briefly for Explorer to register both spacer slots in NotifyIconSettings, promote them
+# to the right of the `^` chevron, and relaunch once if any slot was newly promoted.
 Start-Sleep -Seconds 2
+$newlyPromoted = $false
 Get-ChildItem "HKCU:\Control Panel\NotifyIconSettings" -ErrorAction SilentlyContinue | ForEach-Object {
     $props = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-    if ($props.ExecutablePath -eq $installedExe) {
+    if ($props.ExecutablePath -eq $installedExe -and $props.IsPromoted -ne 1) {
         Set-ItemProperty -Path $_.PSPath -Name "IsPromoted" -Value 1 -Type DWord -ErrorAction SilentlyContinue
+        $newlyPromoted = $true
     }
+}
+if ($newlyPromoted) {
+    Stop-Process -Name "neptune-tray" -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+    $res2 = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine      = "`"$installedExe`""
+        CurrentDirectory = $installDir
+    }
+    if ($res2.ReturnValue -ne 0) {
+        Start-Process -FilePath $installedExe -WorkingDirectory $installDir
+    }
+    Start-Sleep -Seconds 1
 }
 
 Write-Output "Installed Neptune Tray to $installedExe"
