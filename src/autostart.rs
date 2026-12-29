@@ -4,8 +4,8 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
 };
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0";
@@ -86,13 +86,18 @@ pub fn set_enabled(enable: bool) -> Result<(), u32> {
     let value_w: Vec<u16> = RUN_VALUE_NAME.encode_utf16().collect();
 
     let mut hkey: HKEY = null_mut();
+    // Opens the key, or creates it on a fresh profile that has none yet.
     let open_status = unsafe {
-        RegOpenKeyExW(
+        RegCreateKeyExW(
             HKEY_CURRENT_USER,
             subkey_w.as_ptr(),
             0,
+            null_mut(),
+            REG_OPTION_NON_VOLATILE,
             KEY_SET_VALUE,
+            null_mut(),
             &mut hkey,
+            null_mut(),
         )
     };
     if open_status != 0 {

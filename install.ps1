@@ -47,7 +47,12 @@ Copy-Item -Path $builtExe -Destination $installedExe -Force
 Unblock-File -Path $installedExe
 
 if (-not $NoAutoStart) {
-    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "NeptuneTray" -Value "`"$installedExe`"" -Type String
+    # A fresh Windows profile may not have this key. Never recreate an existing one: that empties it.
+    $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    if (-not (Test-Path $runKey)) {
+        New-Item -Path $runKey -Force | Out-Null
+    }
+    Set-ItemProperty -Path $runKey -Name "NeptuneTray" -Value "`"$installedExe`"" -Type String
 }
 
 $wsh = New-Object -ComObject WScript.Shell
