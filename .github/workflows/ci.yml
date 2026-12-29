@@ -26,11 +26,30 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Upload executable
+      - name: Assemble package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory package | Out-Null
+          Copy-Item target/release/neptune-tray.exe, install.ps1, Kur.cmd package
+
+      - name: Install the package, then install over it
+        shell: pwsh
+        run: |
+          $exe = "$env:LOCALAPPDATA\NeptuneTray\neptune-tray.exe"
+          foreach ($attempt in 1..2) {
+            cmd /c "package\Kur.cmd < nul"
+            if ($LASTEXITCODE -ne 0) { throw "Kur.cmd failed on attempt $attempt" }
+            if ((Get-FileHash $exe).Hash -ne (Get-FileHash package/neptune-tray.exe).Hash) { throw "Wrong executable installed" }
+            $running = @(Get-Process neptune-tray -ErrorAction SilentlyContinue)
+            if ($running.Count -ne 1 -or $running[0].Path -ne $exe) { throw "Expected one running copy" }
+            $run = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).NeptuneTray
+            if ($run -ne "`"$exe`"") { throw "Autostart entry is wrong: $run" }
+          }
+          Stop-Process -Name neptune-tray
+
+      - name: Upload package
         uses: actions/upload-artifact@v4
         with:
-          name: neptune-tray
-          path: |
-            target/release/neptune-tray.exe
-            install.ps1
+          name: NeptuneTray
+          path: package
           if-no-files-found: error

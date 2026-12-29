@@ -11,6 +11,13 @@ $installDir = Join-Path $env:LOCALAPPDATA "NeptuneTray"
 $installedExe = Join-Path $installDir "neptune-tray.exe"
 $builtExe = Join-Path $repoRoot "target\release\neptune-tray.exe"
 
+# The downloadable package ships the executable next to this script, so there is nothing to build.
+$packagedExe = Join-Path $repoRoot "neptune-tray.exe"
+if (Test-Path $packagedExe) {
+    $builtExe = $packagedExe
+    $SkipBuild = $true
+}
+
 if (-not $SkipBuild) {
     Push-Location $repoRoot
     try {
@@ -27,11 +34,17 @@ if (-not (Test-Path $builtExe)) {
     throw "Release binary not found at $builtExe"
 }
 
-Stop-Process -Name "neptune-tray" -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
+# Windows keeps the executable locked until the old process is really gone.
+$running = Get-Process -Name "neptune-tray" -ErrorAction SilentlyContinue
+if ($running) {
+    $running | Stop-Process -Force
+    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+}
 
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 Copy-Item -Path $builtExe -Destination $installedExe -Force
+# Drop the "downloaded from the internet" mark so Windows does not ask again at every sign-in.
+Unblock-File -Path $installedExe
 
 if (-not $NoAutoStart) {
     Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "NeptuneTray" -Value "`"$installedExe`"" -Type String

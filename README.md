@@ -53,9 +53,9 @@ Communication uses 64-byte input and output reports on vendor-defined collection
 
 ## Install and run
 
-### Prebuilt binary
+### Prebuilt package
 
-Download `neptune-tray.exe` from the [Releases](https://github.com/cmade1/neptune-tray/releases) page, or build and install locally with `install.ps1`.
+Download `NeptuneTray` from the latest successful [CI run](https://github.com/cmade1/neptune-tray/actions/workflows/ci.yml), extract the zip, and double-click `Kur.cmd` ("Install"). It needs no administrator rights and also updates an existing installation.
 
 ### Build from source
 
