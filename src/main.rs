@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-pub mod autostart;
-pub mod hid;
-pub mod icon;
-pub mod protocol;
-pub mod state;
-pub mod tray;
+mod autostart;
+mod hid;
+mod i18n;
+mod icon;
+mod protocol;
+mod state;
+mod taskbar;
+mod tray;
+mod win;
 
 fn run_once_cli() {
     unsafe {
@@ -35,16 +38,21 @@ fn run_once_cli() {
                     );
                 }
                 None => {
-                    println!("Interface {:?}: no response -> {:?}", snap.mode, snap.status);
+                    println!(
+                        "Interface {:?}: no response -> {:?}",
+                        snap.mode, snap.status
+                    );
                 }
             }
         }
     }
-    let resolved = hid::query_headset();
-    let view = state::build_tray_view(&resolved);
+    let resolved = hid::query_ordered_candidates(&snapshots, |snap| snap.status);
     println!("Resolved status: {resolved:?}");
-    println!("Tray tooltip:    {}", view.tooltip);
-    println!("Icon text/tone:  {} ({:?})", view.icon.text, view.icon.tone);
+    println!(
+        "Tray tooltip:    {}",
+        i18n::Lang::system().status(&resolved)
+    );
+    println!("Icon tone:       {:?}", state::icon_tone(&resolved));
 }
 
 fn main() {

@@ -34,7 +34,9 @@ fn main() {
     }
 
     let Some(rc_exe) = find_rc_exe() else {
-        println!("cargo:warning=Windows SDK rc.exe not found; skipping embedded app icon and metadata");
+        println!(
+            "cargo:warning=Windows SDK rc.exe not found; skipping embedded app icon and metadata"
+        );
         return;
     };
 

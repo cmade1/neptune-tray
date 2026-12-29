@@ -11,18 +11,27 @@ ATK's web configurator reads battery status from a Chromium tab over WebHID. `ne
 
 ## Features
 
-- **ATK Hub-style taskbar widget:** Renders a compact `64x28` indicator directly to the right of the `^` overflow chevron (`[|||||] 100%` with 1 to 5 charge bars on battery, and split brackets with an orange charging bolt while plugged into USB-C).
+- **ATK Hub-style taskbar widget:** Renders a compact `64x28` indicator directly to the right of the `^` overflow chevron (`[|||||] 100%`). It shows 1 to 5 bars on battery, amber at `<= 20%`, red at `<= 10%`, an orange bolt while charging, and a solid green battery once fully charged.
+- **Stays in front of the taskbar:** The widget window is owned by the taskbar, so Windows itself keeps it visible when you minimize, restore, or switch apps.
 - **2.4 GHz dongle and USB-C wired support:** Reads both the wireless receiver (`0x373B:0x1262`) and direct USB-C mode (`0x373B:0x1261`), prioritizing wired when both are connected.
 - **Unplug transition smoothing:** Uses fast reconnect retries (`ReconnectHold`) when unplugging USB-C so the 2.4 GHz radio wake-up does not flash offline.
-- **Zero Web Hub lockouts:** Opens the HID interface in shared overlapped mode (`FILE_SHARE_READ | FILE_SHARE_WRITE`) only for each poll (< 1 second every 30 seconds) and closes the handle right after.
-- **Native Windows 11 integration:** Adapts to light and dark taskbars (`SystemUsesLightTheme`), hides during fullscreen games or videos, recovers after `explorer.exe` restarts (`TaskbarCreated`), enforces a single instance, and sends one low-battery Windows notification at `<= 20%` (re-arming on charge or `>= 25%`).
+- **Zero Web Hub lockouts:** Opens the HID interface in shared overlapped mode (`FILE_SHARE_READ | FILE_SHARE_WRITE`) only for each poll (usually well under a second, every 30 seconds) and closes the handle right after.
+- **Native Windows 11 integration:** Adapts to light and dark taskbars (`SystemUsesLightTheme`), hides during fullscreen games or videos on the taskbar's monitor, recovers after `explorer.exe` restarts (`TaskbarCreated`), enforces a single instance, and sends one low-battery Windows notification at `<= 20%` (re-arming on charge or `>= 25%`).
+- **English and Turkish:** Menu, tooltip, and notification text follow the Windows display language.
 
 ## Footprint
 
-- Standalone release binary: ~185 KB (`neptune-tray.exe`, with embedded icon and version metadata)
+- Standalone release binary: under 400 KB (`neptune-tray.exe`, with embedded icon and version metadata)
 - Private memory usage: ~1.8 MB
 - Idle CPU: 0%
 - Direct Cargo dependencies: `windows-sys` only (no GUI framework, Electron, or C HID wrapper)
+
+## How it stays light
+
+- Window and taskbar changes arrive as events. A slow 2-second check only covers what Windows does not announce.
+- Nothing is redrawn unless the battery, theme, size, or hover state changed.
+- The headset's device path is remembered, so a poll does not enumerate every HID device.
+- Headset I/O runs on its own sleeping thread and never blocks the taskbar or the menu.
 
 ## Supported hardware
 
@@ -75,7 +84,7 @@ Example output:
 Interface Dongle: raw=[55 65 64 02 00 00 00 FF 00 04 00 00 01 03 00 00] -> Connected(BatteryReading { level: 100, state: Discharging, mode: Dongle, raw_state: 2 })
 Resolved status: Connected(BatteryReading { level: 100, state: Discharging, mode: Dongle, raw_state: 2 })
 Tray tooltip:    ATK Neptune N9 V2 Ultimate: 100% (2.4G Dongle)
-Icon text/tone:  100 (Normal)
+Icon tone:       Normal
 ```
 
 ## Development

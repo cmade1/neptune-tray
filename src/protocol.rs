@@ -67,7 +67,11 @@ pub fn parse_battery_response(buf: &[u8], mode: ConnectionMode) -> Option<Headse
         0x04 => ChargeState::Full,
         other => ChargeState::Unknown(other),
     };
-    let effective_level = if state == ChargeState::Full { 100 } else { level };
+    let effective_level = if state == ChargeState::Full {
+        100
+    } else {
+        level
+    };
 
     Some(HeadsetStatus::Connected(BatteryReading {
         level: effective_level,
@@ -77,33 +81,15 @@ pub fn parse_battery_response(buf: &[u8], mode: ConnectionMode) -> Option<Headse
     }))
 }
 
-pub fn select_preferred_status(statuses: &[HeadsetStatus]) -> HeadsetStatus {
-    let mut best_connected: Option<BatteryReading> = None;
-    let mut best_offline: Option<ConnectionMode> = None;
-
-    for status in statuses {
-        match *status {
-            HeadsetStatus::Connected(reading) => match best_connected {
-                None => best_connected = Some(reading),
-                Some(prev) if reading.mode < prev.mode => best_connected = Some(reading),
-                _ => {}
-            },
-            HeadsetStatus::Offline(mode) => match best_offline {
-                None => best_offline = Some(mode),
-                Some(prev) if mode < prev => best_offline = Some(mode),
-                _ => {}
-            },
-            HeadsetStatus::Disconnected => {}
-        }
-    }
-
-    if let Some(reading) = best_connected {
-        HeadsetStatus::Connected(reading)
-    } else if let Some(mode) = best_offline {
-        HeadsetStatus::Offline(mode)
-    } else {
-        HeadsetStatus::Disconnected
-    }
+/// Recognizes the headset or its dongle from a device path such as
+/// `\\?\hid#vid_373b&pid_1262&mi_02#...`, so unrelated devices are never opened.
+pub fn is_headset_path(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let hex_after = |key: &str| {
+        let start = path.find(key)? + key.len();
+        u16::from_str_radix(path.get(start..start + 4)?, 16).ok()
+    };
+    hex_after("vid_") == Some(VID_ATK) && hex_after("pid_").and_then(mode_for_pid).is_some()
 }
 
 #[cfg(test)]
@@ -134,8 +120,8 @@ mod tests {
     fn parses_live_dongle_discharging_response() {
         let mut raw = [0u8; 64];
         raw[..16].copy_from_slice(&[
-            0x55, 0x65, 0x28, 0x02, 0x00, 0x00, 0x00, 0xFF,
-            0x00, 0x04, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00,
+            0x55, 0x65, 0x28, 0x02, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x04, 0x00, 0x00, 0x01, 0x03,
+            0x00, 0x00,
         ]);
 
         let parsed = parse_battery_response(&raw, ConnectionMode::Dongle);
@@ -214,38 +200,29 @@ mod tests {
 
     #[test]
     fn rejects_short_or_mismatched_headers() {
-        assert_eq!(parse_battery_response(&[0x55, 0x65, 40], ConnectionMode::Dongle), None);
-        assert_eq!(parse_battery_response(&[0x55, 0x64, 40, 0x02], ConnectionMode::Dongle), None);
-        assert_eq!(parse_battery_response(&[0x00, 0x65, 40, 0x02], ConnectionMode::Dongle), None);
+        assert_eq!(
+            parse_battery_response(&[0x55, 0x65, 40], ConnectionMode::Dongle),
+            None
+        );
+        assert_eq!(
+            parse_battery_response(&[0x55, 0x64, 40, 0x02], ConnectionMode::Dongle),
+            None
+        );
+        assert_eq!(
+            parse_battery_response(&[0x00, 0x65, 40, 0x02], ConnectionMode::Dongle),
+            None
+        );
     }
 
     #[test]
-    fn selects_wired_before_dongle_and_falls_back_when_first_offline() {
-        let wired_ok = HeadsetStatus::Connected(BatteryReading {
-            level: 50,
-            state: ChargeState::Charging,
-            mode: ConnectionMode::Wired,
-            raw_state: 0x03,
-        });
-        let dongle_ok = HeadsetStatus::Connected(BatteryReading {
-            level: 49,
-            state: ChargeState::Discharging,
-            mode: ConnectionMode::Dongle,
-            raw_state: 0x02,
-        });
-
-        assert_eq!(select_preferred_status(&[]), HeadsetStatus::Disconnected);
-        assert_eq!(select_preferred_status(&[dongle_ok, wired_ok]), wired_ok);
-        assert_eq!(
-            select_preferred_status(&[HeadsetStatus::Offline(ConnectionMode::Wired), dongle_ok]),
-            dongle_ok
-        );
-        assert_eq!(
-            select_preferred_status(&[
-                HeadsetStatus::Offline(ConnectionMode::Dongle),
-                HeadsetStatus::Offline(ConnectionMode::Wired),
-            ]),
-            HeadsetStatus::Offline(ConnectionMode::Wired)
-        );
+    fn recognizes_only_headset_device_paths() {
+        assert!(is_headset_path(
+            r"\\?\hid#vid_373b&pid_1262&mi_02&col05#8&1#{guid}"
+        ));
+        assert!(is_headset_path(r"\\?\HID#VID_373B&PID_1261#8&1#{guid}"));
+        assert!(!is_headset_path(r"\\?\hid#vid_373b&pid_9999#8&1#{guid}"));
+        assert!(!is_headset_path(r"\\?\hid#vid_046d&pid_1262#8&1#{guid}"));
+        assert!(!is_headset_path("vid_373b&pid_12"));
+        assert!(!is_headset_path(""));
     }
 }

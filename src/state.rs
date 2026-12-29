@@ -1,47 +1,42 @@
-use crate::protocol::{ChargeState, ConnectionMode, HeadsetStatus};
+use crate::protocol::{ChargeState, HeadsetStatus};
 
 pub const LOW_BATTERY_THRESHOLD: u8 = 20;
 pub const LOW_BATTERY_RESET_LEVEL: u8 = 25;
+
+pub const CRITICAL_BATTERY_THRESHOLD: u8 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconTone {
     Normal,
     Charging,
+    Full,
     Low,
     Critical,
     Muted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IconSpec {
-    pub text: String,
-    pub tone: IconTone,
-    pub charging_bar: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrayView {
-    pub icon: IconSpec,
-    pub tooltip: String,
-    pub menu_status: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NotificationAlert {
-    pub title: &'static str,
-    pub body: String,
+pub fn icon_tone(status: &HeadsetStatus) -> IconTone {
+    let HeadsetStatus::Connected(reading) = status else {
+        return IconTone::Muted;
+    };
+    match reading.state {
+        ChargeState::Charging => IconTone::Charging,
+        ChargeState::Full => IconTone::Full,
+        ChargeState::Discharging | ChargeState::Unknown(_) => {
+            if reading.level <= CRITICAL_BATTERY_THRESHOLD {
+                IconTone::Critical
+            } else if reading.level <= LOW_BATTERY_THRESHOLD {
+                IconTone::Low
+            } else {
+                IconTone::Normal
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct LowBatteryTracker {
     notified: bool,
-}
-
-fn mode_label(mode: ConnectionMode) -> &'static str {
-    match mode {
-        ConnectionMode::Dongle => "2.4G Dongle",
-        ConnectionMode::Wired => "USB-C",
-    }
 }
 
 pub fn battery_bar_count(level: u8) -> u8 {
@@ -96,89 +91,13 @@ impl ReconnectHold {
     }
 }
 
-pub fn build_tray_view(status: &HeadsetStatus) -> TrayView {
-    match status {
-        HeadsetStatus::Connected(reading) => {
-            let mode = mode_label(reading.mode);
-            let (tone, charging_bar, summary) = match reading.state {
-                ChargeState::Charging => (
-                    IconTone::Charging,
-                    true,
-                    format!(
-                        "ATK Neptune N9 V2 Ultimate: {}% - Charging ({mode})",
-                        reading.level
-                    ),
-                ),
-                ChargeState::Full => (
-                    IconTone::Charging,
-                    true,
-                    format!(
-                        "ATK Neptune N9 V2 Ultimate: {}% - Fully Charged ({mode})",
-                        reading.level
-                    ),
-                ),
-                ChargeState::Discharging | ChargeState::Unknown(_) => {
-                    let tone = if reading.level <= 10 {
-                        IconTone::Critical
-                    } else if reading.level <= LOW_BATTERY_THRESHOLD {
-                        IconTone::Low
-                    } else {
-                        IconTone::Normal
-                    };
-                    (
-                        tone,
-                        false,
-                        format!("ATK Neptune N9 V2 Ultimate: {}% ({mode})", reading.level),
-                    )
-                }
-            };
-
-            TrayView {
-                icon: IconSpec {
-                    text: reading.level.to_string(),
-                    tone,
-                    charging_bar,
-                },
-                tooltip: summary.clone(),
-                menu_status: summary,
-            }
-        }
-        HeadsetStatus::Offline(mode) => {
-            let summary = format!(
-                "ATK Neptune N9 V2 Ultimate: Offline ({})",
-                mode_label(*mode)
-            );
-            TrayView {
-                icon: IconSpec {
-                    text: "--".to_string(),
-                    tone: IconTone::Muted,
-                    charging_bar: false,
-                },
-                tooltip: summary.clone(),
-                menu_status: summary,
-            }
-        }
-        HeadsetStatus::Disconnected => {
-            let summary = "ATK Neptune N9 V2 Ultimate: Disconnected".to_string();
-            TrayView {
-                icon: IconSpec {
-                    text: "--".to_string(),
-                    tone: IconTone::Muted,
-                    charging_bar: false,
-                },
-                tooltip: summary.clone(),
-                menu_status: summary,
-            }
-        }
-    }
-}
-
 impl LowBatteryTracker {
     pub fn new() -> Self {
         Self { notified: false }
     }
 
-    pub fn evaluate(&mut self, status: &HeadsetStatus) -> Option<NotificationAlert> {
+    /// Returns the battery level to warn about, once per discharge.
+    pub fn evaluate(&mut self, status: &HeadsetStatus) -> Option<u8> {
         let HeadsetStatus::Connected(reading) = status else {
             return None;
         };
@@ -195,13 +114,7 @@ impl LowBatteryTracker {
                 }
                 if reading.level <= LOW_BATTERY_THRESHOLD && !self.notified {
                     self.notified = true;
-                    return Some(NotificationAlert {
-                        title: "Low Headset Battery",
-                        body: format!(
-                            "ATK Neptune N9 V2 Ultimate is at {}%. Connect USB-C to charge.",
-                            reading.level
-                        ),
-                    });
+                    return Some(reading.level);
                 }
                 None
             }
@@ -224,71 +137,19 @@ mod tests {
     }
 
     #[test]
-    fn maps_discharging_levels_to_normal_low_and_critical_tones() {
-        let normal = build_tray_view(&reading(40, ChargeState::Discharging, ConnectionMode::Dongle));
-        assert_eq!(normal.icon.text, "40");
-        assert_eq!(normal.icon.tone, IconTone::Normal);
-        assert!(!normal.icon.charging_bar);
-        assert_eq!(normal.tooltip, "ATK Neptune N9 V2 Ultimate: 40% (2.4G Dongle)");
-
-        let low = build_tray_view(&reading(20, ChargeState::Discharging, ConnectionMode::Dongle));
-        assert_eq!(low.icon.text, "20");
-        assert_eq!(low.icon.tone, IconTone::Low);
-
-        let critical = build_tray_view(&reading(10, ChargeState::Discharging, ConnectionMode::Dongle));
-        assert_eq!(critical.icon.text, "10");
-        assert_eq!(critical.icon.tone, IconTone::Critical);
-    }
-
-    #[test]
-    fn formats_charging_full_offline_and_disconnected_views() {
-        let charging = build_tray_view(&reading(45, ChargeState::Charging, ConnectionMode::Wired));
-        assert_eq!(charging.icon.text, "45");
-        assert_eq!(charging.icon.tone, IconTone::Charging);
-        assert!(charging.icon.charging_bar);
+    fn maps_status_to_icon_tone_at_threshold_boundaries() {
+        let tone = |level, state| icon_tone(&reading(level, state, ConnectionMode::Dongle));
+        assert_eq!(tone(21, ChargeState::Discharging), IconTone::Normal);
+        assert_eq!(tone(20, ChargeState::Discharging), IconTone::Low);
+        assert_eq!(tone(11, ChargeState::Discharging), IconTone::Low);
+        assert_eq!(tone(10, ChargeState::Discharging), IconTone::Critical);
+        assert_eq!(tone(5, ChargeState::Charging), IconTone::Charging);
+        assert_eq!(tone(100, ChargeState::Full), IconTone::Full);
         assert_eq!(
-            charging.tooltip,
-            "ATK Neptune N9 V2 Ultimate: 45% - Charging (USB-C)"
+            icon_tone(&HeadsetStatus::Offline(ConnectionMode::Dongle)),
+            IconTone::Muted
         );
-
-        let full = build_tray_view(&reading(100, ChargeState::Full, ConnectionMode::Wired));
-        assert_eq!(full.icon.text, "100");
-        assert_eq!(full.icon.tone, IconTone::Charging);
-        assert!(full.icon.charging_bar);
-        assert_eq!(
-            full.tooltip,
-            "ATK Neptune N9 V2 Ultimate: 100% - Fully Charged (USB-C)"
-        );
-
-        let offline = build_tray_view(&HeadsetStatus::Offline(ConnectionMode::Dongle));
-        assert_eq!(offline.icon.text, "--");
-        assert_eq!(offline.icon.tone, IconTone::Muted);
-        assert!(!offline.icon.charging_bar);
-        assert_eq!(
-            offline.tooltip,
-            "ATK Neptune N9 V2 Ultimate: Offline (2.4G Dongle)"
-        );
-
-        let disconnected = build_tray_view(&HeadsetStatus::Disconnected);
-        assert_eq!(disconnected.icon.text, "--");
-        assert_eq!(disconnected.icon.tone, IconTone::Muted);
-        assert_eq!(disconnected.tooltip, "ATK Neptune N9 V2 Ultimate: Disconnected");
-    }
-
-    #[test]
-    fn all_tooltips_fit_notifyicondataw_128_wide_char_limit() {
-        let samples = [
-            reading(100, ChargeState::Full, ConnectionMode::Dongle),
-            reading(15, ChargeState::Charging, ConnectionMode::Dongle),
-            reading(5, ChargeState::Discharging, ConnectionMode::Wired),
-            HeadsetStatus::Offline(ConnectionMode::Dongle),
-            HeadsetStatus::Disconnected,
-        ];
-        for sample in &samples {
-            let view = build_tray_view(sample);
-            assert!(view.tooltip.encode_utf16().count() < 128);
-            assert!(!view.tooltip.contains('\u{2014}'));
-        }
+        assert_eq!(icon_tone(&HeadsetStatus::Disconnected), IconTone::Muted);
     }
 
     #[test]
@@ -297,27 +158,39 @@ mod tests {
 
         // Normal level: no alert
         assert_eq!(
-            tracker.evaluate(&reading(21, ChargeState::Discharging, ConnectionMode::Dongle)),
+            tracker.evaluate(&reading(
+                21,
+                ChargeState::Discharging,
+                ConnectionMode::Dongle
+            )),
             None
         );
 
         // Drop to 20%: fires once
-        let alert = tracker
-            .evaluate(&reading(20, ChargeState::Discharging, ConnectionMode::Dongle))
-            .expect("should fire at 20%");
-        assert_eq!(alert.title, "Low Headset Battery");
         assert_eq!(
-            alert.body,
-            "ATK Neptune N9 V2 Ultimate is at 20%. Connect USB-C to charge."
+            tracker.evaluate(&reading(
+                20,
+                ChargeState::Discharging,
+                ConnectionMode::Dongle
+            )),
+            Some(20)
         );
 
         // Repeated polls at 20%, 19%, 24%, or Offline do NOT re-fire
         assert_eq!(
-            tracker.evaluate(&reading(20, ChargeState::Discharging, ConnectionMode::Dongle)),
+            tracker.evaluate(&reading(
+                20,
+                ChargeState::Discharging,
+                ConnectionMode::Dongle
+            )),
             None
         );
         assert_eq!(
-            tracker.evaluate(&reading(19, ChargeState::Discharging, ConnectionMode::Dongle)),
+            tracker.evaluate(&reading(
+                19,
+                ChargeState::Discharging,
+                ConnectionMode::Dongle
+            )),
             None
         );
         assert_eq!(
@@ -325,18 +198,30 @@ mod tests {
             None
         );
         assert_eq!(
-            tracker.evaluate(&reading(24, ChargeState::Discharging, ConnectionMode::Dongle)),
+            tracker.evaluate(&reading(
+                24,
+                ChargeState::Discharging,
+                ConnectionMode::Dongle
+            )),
             None
         );
 
         // Recovery to >= 25% re-arms
         assert_eq!(
-            tracker.evaluate(&reading(25, ChargeState::Discharging, ConnectionMode::Dongle)),
+            tracker.evaluate(&reading(
+                25,
+                ChargeState::Discharging,
+                ConnectionMode::Dongle
+            )),
             None
         );
         assert!(
             tracker
-                .evaluate(&reading(18, ChargeState::Discharging, ConnectionMode::Dongle))
+                .evaluate(&reading(
+                    18,
+                    ChargeState::Discharging,
+                    ConnectionMode::Dongle
+                ))
                 .is_some()
         );
 
@@ -347,7 +232,11 @@ mod tests {
         );
         assert!(
             tracker
-                .evaluate(&reading(18, ChargeState::Discharging, ConnectionMode::Dongle))
+                .evaluate(&reading(
+                    18,
+                    ChargeState::Discharging,
+                    ConnectionMode::Dongle
+                ))
                 .is_some()
         );
     }

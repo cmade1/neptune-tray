@@ -8,9 +8,8 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS,
-    HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetPreparsedData, HidP_GetCaps,
-    PHIDP_PREPARSED_DATA,
+    GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData,
+    HidD_GetAttributes, HidD_GetPreparsedData, HidP_GetCaps, PHIDP_PREPARSED_DATA,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
@@ -25,7 +24,7 @@ use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSin
 
 use crate::protocol::{
     ConnectionMode, HeadsetStatus, REPORT_LEN, USAGE_BATTERY, USAGE_PAGE_BATTERY, VID_ATK,
-    build_battery_query, mode_for_pid, parse_battery_response,
+    build_battery_query, is_headset_path, mode_for_pid, parse_battery_response,
 };
 
 const IO_TIMEOUT_MS: u32 = 1000;
@@ -84,22 +83,38 @@ struct CandidateDevice {
     out_len: usize,
 }
 
-pub fn query_headset() -> HeadsetStatus {
-    let mut candidates = enumerate_candidates();
-    candidates.sort_by_key(|c| c.mode);
-    query_ordered_candidates(&candidates, |candidate| probe_candidate(candidate).status)
+/// Battery reader that remembers the headset's device paths between polls, so a normal poll
+/// opens one known device instead of enumerating every HID interface on the system.
+#[derive(Default)]
+pub struct HeadsetReader {
+    candidates: Vec<CandidateDevice>,
+}
+
+impl HeadsetReader {
+    pub fn query(&mut self, rescan: bool) -> HeadsetStatus {
+        if rescan || self.candidates.is_empty() {
+            self.candidates = enumerate_candidates();
+        }
+        let mut unanswered = false;
+        let status = query_ordered_candidates(&self.candidates, |candidate| {
+            let snapshot = probe_candidate(candidate);
+            unanswered |= snapshot.raw_bytes.is_none();
+            snapshot.status
+        });
+        // A powered-off headset still gets an answer from its dongle. Silence means the remembered
+        // path may be stale, so look the device up again next time.
+        if unanswered && !matches!(status, HeadsetStatus::Connected(_)) {
+            self.candidates.clear();
+        }
+        status
+    }
 }
 
 pub fn probe_all_interfaces() -> Vec<ProbeSnapshot> {
-    let mut candidates = enumerate_candidates();
-    candidates.sort_by_key(|c| c.mode);
-
-    candidates
-        .into_iter()
-        .map(|candidate| probe_candidate(&candidate))
-        .collect()
+    enumerate_candidates().iter().map(probe_candidate).collect()
 }
 
+/// Lists the headset's battery interfaces, wired first.
 fn enumerate_candidates() -> Vec<CandidateDevice> {
     let mut out = Vec::new();
     unsafe {
@@ -135,7 +150,7 @@ fn enumerate_candidates() -> Vec<CandidateDevice> {
                 continue;
             };
 
-            if !path_contains_atk_vid(&path_wide) {
+            if !is_headset_path(&String::from_utf16_lossy(&path_wide)) {
                 continue;
             }
 
@@ -186,6 +201,7 @@ fn enumerate_candidates() -> Vec<CandidateDevice> {
             }
         }
     }
+    out.sort_by_key(|c| c.mode);
     out
 }
 
@@ -228,15 +244,6 @@ unsafe fn get_interface_path(
         }
     }
     extract_detail_device_path(&raw_words, required_bytes as usize)
-}
-
-fn path_contains_atk_vid(path_wide: &[u16]) -> bool {
-    let ascii_lower: String = path_wide
-        .iter()
-        .take_while(|&&c| c != 0)
-        .map(|&c| char::from_u32(u32::from(c)).unwrap_or('?').to_ascii_lowercase())
-        .collect();
-    ascii_lower.contains("vid_373b")
 }
 
 fn probe_candidate(candidate: &CandidateDevice) -> ProbeSnapshot {
@@ -439,7 +446,7 @@ fn extract_detail_device_path(raw_words: &[u32], required_bytes: usize) -> Optio
     }
 }
 
-fn query_ordered_candidates<T, F>(candidates: &[T], mut probe: F) -> HeadsetStatus
+pub fn query_ordered_candidates<T, F>(candidates: &[T], mut probe: F) -> HeadsetStatus
 where
     F: FnMut(&T) -> HeadsetStatus,
 {

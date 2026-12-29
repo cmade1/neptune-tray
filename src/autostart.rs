@@ -86,8 +86,15 @@ pub fn set_enabled(enable: bool) -> Result<(), u32> {
     let value_w: Vec<u16> = RUN_VALUE_NAME.encode_utf16().collect();
 
     let mut hkey: HKEY = null_mut();
-    let open_status =
-        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
     if open_status != 0 {
         return Err(open_status);
     }
@@ -142,9 +149,6 @@ mod tests {
             r"C:\Users\John Doe\Apps\neptune-tray.exe",
             &exe
         ));
-        assert!(!matches_run_command(
-            r#""C:\Other\neptune-tray.exe""#,
-            &exe
-        ));
+        assert!(!matches_run_command(r#""C:\Other\neptune-tray.exe""#, &exe));
     }
 }

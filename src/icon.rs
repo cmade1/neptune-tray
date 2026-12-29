@@ -1,21 +1,20 @@
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{GetLastError, RECT};
+use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{
-    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateBitmap,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DeleteDC, DeleteObject, DrawTextW,
-    FF_SWISS, FW_SEMIBOLD, GdiFlush, HBITMAP, HDC, HGDIOBJ, OUT_TT_PRECIS, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateBitmap, CreateFontW, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DrawTextW, FF_SWISS, FW_SEMIBOLD,
+    OUT_TT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, GetSystemMetrics, HICON, ICONINFO, SM_CXSMICON, SM_CYSMICON,
+    CreateIconIndirect, DestroyIcon, HICON, ICONINFO,
 };
 
-use crate::protocol::{ChargeState, HeadsetStatus};
-use crate::state::{IconSpec, IconTone, battery_bar_count};
+use crate::protocol::HeadsetStatus;
+use crate::state::{IconTone, battery_bar_count, icon_tone};
+use crate::win::{DcGuard, DibSection, GdiObjGuard, last_error};
 
 pub struct OwnedIcon(pub HICON);
 
@@ -24,28 +23,6 @@ impl Drop for OwnedIcon {
         if !self.0.is_null() {
             unsafe {
                 DestroyIcon(self.0);
-            }
-        }
-    }
-}
-
-struct DcGuard(HDC);
-impl Drop for DcGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                DeleteDC(self.0);
-            }
-        }
-    }
-}
-
-struct GdiObjGuard(HGDIOBJ);
-impl Drop for GdiObjGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                DeleteObject(self.0);
             }
         }
     }
@@ -73,24 +50,9 @@ pub fn is_light_taskbar() -> bool {
     status == 0 && data != 0
 }
 
-fn premultiply_bgra(r: u8, g: u8, b: u8, a: u8) -> u32 {
-    let pr = ((u16::from(r) * u16::from(a) + 127) / 255) as u32;
-    let pg = ((u16::from(g) * u16::from(a) + 127) / 255) as u32;
-    let pb = ((u16::from(b) * u16::from(a) + 127) / 255) as u32;
-    (u32::from(a) << 24) | (pr << 16) | (pg << 8) | pb
-}
-
-fn monochrome_rgb(light_taskbar: bool) -> (u8, u8, u8) {
-    if light_taskbar {
-        (0x1F, 0x23, 0x28)
-    } else {
-        (0xFF, 0xFF, 0xFF)
-    }
-}
-
 // DirectWrite-style text contrast curve: boosts white anti-aliased strokes on dark taskbars
 // so thin stems match the crisp visual brightness of Windows 11 system icons.
-fn contrast_alpha(lum: u8, tone: IconTone, light_taskbar: bool) -> u8 {
+fn contrast_alpha(lum: u8, muted: bool, light_taskbar: bool) -> u8 {
     if lum == 0 {
         return 0;
     }
@@ -98,7 +60,7 @@ fn contrast_alpha(lum: u8, tone: IconTone, light_taskbar: bool) -> u8 {
     let boosted = ((f32::from(lum) / 255.0).powf(gamma) * 255.0)
         .round()
         .clamp(0.0, 255.0) as u8;
-    if tone == IconTone::Muted {
+    if muted {
         ((u16::from(boosted) * 170 + 127) / 255) as u8
     } else {
         boosted
@@ -113,39 +75,8 @@ fn rasterize_hinted_text(
     font_px: i32,
 ) -> Result<Vec<u8>, u32> {
     unsafe {
-        let mem_dc = CreateCompatibleDC(null_mut());
-        if mem_dc.is_null() {
-            return Err(GetLastError().max(1));
-        }
-        let _dc_guard = DcGuard(mem_dc);
-
-        let mut bmi: BITMAPINFO = zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: work_w as i32,
-            biHeight: -(work_h as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..zeroed()
-        };
-
-        let mut bits_ptr: *mut core::ffi::c_void = null_mut();
-        let bmp = CreateDIBSection(
-            mem_dc,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            null_mut(),
-            0,
-        );
-        if bmp.is_null() || bits_ptr.is_null() {
-            return Err(GetLastError().max(1));
-        }
-        let _bmp_guard = GdiObjGuard(bmp);
-
-        let pixel_count = work_w * work_h;
-        std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, pixel_count);
+        let mem_dc = DcGuard::memory()?;
+        let mut dib = DibSection::new(work_w, work_h)?;
 
         let mut face = [0u16; 32];
         for (dst, src) in face.iter_mut().zip(face_name.encode_utf16()) {
@@ -169,15 +100,15 @@ fn rasterize_hinted_text(
             face.as_ptr(),
         );
         if font.is_null() {
-            return Err(GetLastError().max(1));
+            return Err(last_error());
         }
         let _font_guard = GdiObjGuard(font);
 
-        let old_bmp = SelectObject(mem_dc, bmp);
-        let old_font = SelectObject(mem_dc, font);
+        let old_bmp = SelectObject(mem_dc.0, dib.handle());
+        let old_font = SelectObject(mem_dc.0, font);
 
-        SetBkMode(mem_dc, TRANSPARENT as i32);
-        SetTextColor(mem_dc, 0x00FF_FFFF);
+        SetBkMode(mem_dc.0, TRANSPARENT as i32);
+        SetTextColor(mem_dc.0, 0x00FF_FFFF);
 
         let mut text_wide: Vec<u16> = text.encode_utf16().collect();
         let mut rect = RECT {
@@ -187,19 +118,18 @@ fn rasterize_hinted_text(
             bottom: work_h as i32,
         };
         DrawTextW(
-            mem_dc,
+            mem_dc.0,
             text_wide.as_mut_ptr(),
             text_wide.len() as i32,
             &mut rect,
             DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
         );
-        GdiFlush();
 
-        SelectObject(mem_dc, old_font);
-        SelectObject(mem_dc, old_bmp);
+        SelectObject(mem_dc.0, old_font);
+        SelectObject(mem_dc.0, old_bmp);
 
-        let src = std::slice::from_raw_parts(bits_ptr.cast::<u32>(), pixel_count);
-        let luma: Vec<u8> = src
+        let luma: Vec<u8> = dib
+            .pixels_mut()
             .iter()
             .map(|&px| {
                 let b = (px & 0xFF) as u8;
@@ -246,65 +176,13 @@ fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
     for i in 0..n {
         let (xi, yi) = poly[i];
         let (xj, yj) = poly[j];
-        let intersects =
-            ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        let intersects = ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
         if intersects {
             inside = !inside;
         }
         j = i;
     }
     inside
-}
-
-fn draw_smooth_bolt(
-    out_luma: &mut [u8],
-    width: usize,
-    height: usize,
-    bx: usize,
-    by: usize,
-    bw: usize,
-    bh: usize,
-) {
-    const SS: usize = 4;
-    let sw = (bw * SS) as f32;
-    let sh = (bh * SS) as f32;
-    let poly = [
-        (sw * 0.80, sh * 0.00),
-        (sw * 0.42, sh * 0.00),
-        (sw * 0.00, sh * 0.57),
-        (sw * 0.46, sh * 0.57),
-        (sw * 0.18, sh * 1.00),
-        (sw * 0.46, sh * 1.00),
-        (sw * 1.00, sh * 0.41),
-        (sw * 0.54, sh * 0.41),
-    ];
-
-    for y in 0..bh {
-        let ty = by + y;
-        if ty >= height {
-            break;
-        }
-        for x in 0..bw {
-            let tx = bx + x;
-            if tx >= width {
-                break;
-            }
-            let mut hits = 0u32;
-            for sy in 0..SS {
-                let py = (y * SS + sy) as f32 + 0.5;
-                for sx in 0..SS {
-                    let px = (x * SS + sx) as f32 + 0.5;
-                    if point_in_polygon(px, py, &poly) {
-                        hits += 1;
-                    }
-                }
-            }
-            let cov = ((hits * 255 + 8) / 16).min(255) as u8;
-            if cov > out_luma[ty * width + tx] {
-                out_luma[ty * width + tx] = cov;
-            }
-        }
-    }
 }
 
 fn blend_over(dst: u32, r: u8, g: u8, b: u8, a: u8) -> u32 {
@@ -338,6 +216,30 @@ fn sd_rounded_box(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, radius: 
     let qx = (px - cx).abs() - hx;
     let qy = (py - cy).abs() - hy;
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+}
+
+type Rgb = (u8, u8, u8);
+type Rgba = (u8, u8, u8, u8);
+
+/// Battery color (with opacity) and text color for a tone on a dark or light taskbar.
+fn palette(tone: IconTone, light_taskbar: bool) -> (Rgba, Rgb) {
+    let opaque = |(r, g, b): Rgb| (r, g, b, 255);
+    match (tone, light_taskbar) {
+        (IconTone::Muted, true) => ((0x6E, 0x76, 0x80, 195), (0x6E, 0x76, 0x80)),
+        (IconTone::Muted, false) => ((0x96, 0x9C, 0xA6, 200), (0x96, 0x9C, 0xA6)),
+        (IconTone::Low, true) => (opaque((0xA8, 0x4F, 0x00)), (0xA8, 0x4F, 0x00)),
+        (IconTone::Low, false) => (opaque((0xFF, 0xB0, 0x2E)), (0xFF, 0xB0, 0x2E)),
+        (IconTone::Critical, true) => (opaque((0xC4, 0x1E, 0x1E)), (0xC4, 0x1E, 0x1E)),
+        (IconTone::Critical, false) => (opaque((0xFF, 0x6B, 0x64)), (0xFF, 0x6B, 0x64)),
+        (IconTone::Full, true) => (opaque((0x0F, 0x7B, 0x0F)), (0x1F, 0x23, 0x28)),
+        (IconTone::Full, false) => (opaque((0x4C, 0xD0, 0x7D)), (0xF0, 0xF2, 0xF6)),
+        (IconTone::Normal | IconTone::Charging, true) => {
+            (opaque((0x1F, 0x23, 0x28)), (0x1F, 0x23, 0x28))
+        }
+        (IconTone::Normal | IconTone::Charging, false) => {
+            (opaque((0xE4, 0xE8, 0xEE)), (0xF0, 0xF2, 0xF6))
+        }
+    }
 }
 
 pub fn render_widget_bgra(
@@ -382,34 +284,14 @@ pub fn render_widget_bgra(
         }
     }
 
-    let (level_opt, charging) = match status {
-        HeadsetStatus::Connected(r) => (
-            Some(r.level),
-            matches!(r.state, ChargeState::Charging | ChargeState::Full),
-        ),
-        HeadsetStatus::Offline(_) | HeadsetStatus::Disconnected => (None, false),
+    let level_opt = match status {
+        HeadsetStatus::Connected(r) => Some(r.level),
+        HeadsetStatus::Offline(_) | HeadsetStatus::Disconnected => None,
     };
-    let offline = level_opt.is_none();
+    let tone = icon_tone(status);
+    let charging = tone == IconTone::Charging;
 
-    let (ir, ig, ib, ia) = if offline {
-        if light_taskbar {
-            (0x6E, 0x76, 0x80, 195u8)
-        } else {
-            (0x96, 0x9C, 0xA6, 200u8)
-        }
-    } else if light_taskbar {
-        (0x1F, 0x23, 0x28, 255u8)
-    } else {
-        (0xE4, 0xE8, 0xEE, 255u8)
-    };
-
-    let (tr, tg, tb) = if offline {
-        (ir, ig, ib)
-    } else if light_taskbar {
-        (0x1F, 0x23, 0x28)
-    } else {
-        (0xF0, 0xF2, 0xF6)
-    };
+    let ((ir, ig, ib, ia), (tr, tg, tb)) = palette(tone, light_taskbar);
 
     // Compact ATK Web Hub proportions fitting cleanly inside 64x28 (2 x 32px Windows 11 tray slots)
     let bx = 3.0 * scale;
@@ -433,7 +315,15 @@ pub fn render_widget_bgra(
             let px = x as f32 + 0.5;
 
             // Positive battery nub on right
-            let d_nub = sd_rounded_box(px, py, nub_x, nub_y, nub_x + nub_w, nub_y + nub_h, 0.9 * scale);
+            let d_nub = sd_rounded_box(
+                px,
+                py,
+                nub_x,
+                nub_y,
+                nub_x + nub_w,
+                nub_y + nub_h,
+                0.9 * scale,
+            );
             let cov_nub = (0.5 - d_nub).clamp(0.0, 1.0);
             if cov_nub > 0.0 {
                 let a = (cov_nub * f32::from(ia)).round() as u8;
@@ -532,19 +422,27 @@ pub fn render_widget_bgra(
             for x in x0..x1 {
                 let a = bolt_alpha[y * width + x];
                 if a > 0 {
-                    pixels[y * width + x] =
-                        blend_over(pixels[y * width + x], 0xFF, 0x74, 0x10, a);
+                    pixels[y * width + x] = blend_over(pixels[y * width + x], 0xFF, 0x74, 0x10, a);
                 }
             }
         }
     } else if let Some(level) = level_opt {
-        // 1..=5 vertical rounded battery bars inside body (ATK Hub image 1)
-        let bars = usize::from(battery_bar_count(level));
+        // 1..=5 vertical rounded battery bars, or one solid fill once fully charged
+        let full = tone == IconTone::Full;
+        let bars = if full {
+            1
+        } else {
+            usize::from(battery_bar_count(level))
+        };
         let pad_x = 2.6 * scale;
         let pad_y = 2.5 * scale;
         let bar_gap = 1.05 * scale;
         let inner_w = bw - 2.0 * pad_x;
-        let bar_w = (inner_w - 4.0 * bar_gap) / 5.0;
+        let bar_w = if full {
+            inner_w
+        } else {
+            (inner_w - 4.0 * bar_gap) / 5.0
+        };
         let bar_y0 = by + pad_y;
         let bar_y1 = by + bh - pad_y;
         let bar_r = 0.45 * scale;
@@ -586,7 +484,6 @@ pub fn render_widget_bgra(
         let ink_h = max_y - min_y;
         let dst_x = (nub_x + nub_w + 4.0 * scale).round() as usize;
         let dst_y = height.saturating_sub(ink_h) / 2;
-        let text_tone = if offline { IconTone::Muted } else { IconTone::Normal };
 
         for ry in 0..ink_h {
             let ty = dst_y + ry;
@@ -599,7 +496,7 @@ pub fn render_widget_bgra(
                     break;
                 }
                 let lum = luma[(min_y + ry) * work_w + (min_x + rx)];
-                let a = contrast_alpha(lum, text_tone, light_taskbar);
+                let a = contrast_alpha(lum, tone == IconTone::Muted, light_taskbar);
                 if a > 0 {
                     pixels[ty * width + tx] = blend_over(pixels[ty * width + tx], tr, tg, tb, a);
                 }
@@ -618,141 +515,14 @@ pub fn render_widget_bgra(
     Ok(pixels)
 }
 
-pub fn render_rgba(
-    spec: &IconSpec,
-    width: usize,
-    height: usize,
-    light_taskbar: bool,
-) -> Result<Vec<u32>, u32> {
-    let charging = spec.charging_bar;
-    let char_count = spec.text.chars().count();
-
-    // Use native Windows 11 Segoe UI Semibold for 1-2 discharging digits, and Windows's
-    // built-in Bahnschrift SemiBold Condensed when sharing horizontal space with the charging bolt or 3 digits.
-    let face_name = if charging || char_count >= 3 {
-        "Bahnschrift SemiBold Condensed"
-    } else {
-        "Segoe UI Semibold"
-    };
-
-    let bolt_w = if charging { ((width * 5) / 16).max(5) } else { 0 };
-    let bolt_h = if charging { ((height * 82) / 100).max(13) } else { 0 };
-    let bolt_gap = if charging { (width / 16).max(1) } else { 0 };
-    let max_text_w = width.saturating_sub(bolt_w + bolt_gap).max(8);
-
-    let work_w = (width * 2).max(32);
-    let work_h = (height * 2).max(32);
-
-    let mut font_px = match (char_count >= 3, charging) {
-        (true, true) => ((height * 82) / 100).max(10) as i32,
-        (true, false) => ((height * 90) / 100).max(11) as i32,
-        (false, true) => ((height * 94) / 100).max(12) as i32,
-        (false, false) => ((height * 94) / 100).max(12) as i32,
-    };
-
-    let mut chosen_luma = Vec::new();
-    let mut chosen_bounds = None;
-
-    for _ in 0..6 {
-        let luma = rasterize_hinted_text(&spec.text, face_name, work_w, work_h, font_px)?;
-        let bounds = tight_ink_bounds(&luma, work_w, work_h);
-        if let Some((min_x, _min_y, max_x, _max_y)) = bounds {
-            let ink_w = max_x - min_x;
-            chosen_luma = luma;
-            chosen_bounds = bounds;
-            if ink_w <= max_text_w || font_px <= 9 {
-                break;
-            }
-            font_px -= 1;
-        } else {
-            chosen_luma = luma;
-            chosen_bounds = None;
-            break;
-        }
-    }
-
-    let mut out_luma = vec![0u8; width * height];
-    if let Some((min_x, min_y, max_x, max_y)) = chosen_bounds {
-        let ink_w = (max_x - min_x).min(max_text_w);
-        let ink_h = (max_y - min_y).min(height);
-        let total_w = (ink_w + if charging { bolt_gap + bolt_w } else { 0 }).min(width);
-        let dst_x = width.saturating_sub(total_w) / 2;
-        let dst_y = height.saturating_sub(ink_h) / 2;
-
-        for ry in 0..ink_h {
-            let ty = dst_y + ry;
-            for rx in 0..ink_w {
-                let tx = dst_x + rx;
-                if tx < width && ty < height {
-                    out_luma[ty * width + tx] = chosen_luma[(min_y + ry) * work_w + (min_x + rx)];
-                }
-            }
-        }
-
-        if charging {
-            let bx = (dst_x + ink_w + bolt_gap).min(width.saturating_sub(bolt_w));
-            let by = height.saturating_sub(bolt_h) / 2;
-            draw_smooth_bolt(&mut out_luma, width, height, bx, by, bolt_w, bolt_h);
-        }
-    }
-
-    let (r, g, b) = monochrome_rgb(light_taskbar);
-    let out: Vec<u32> = out_luma
-        .into_iter()
-        .map(|lum| {
-            let alpha = contrast_alpha(lum, spec.tone, light_taskbar);
-            if alpha == 0 {
-                0
-            } else {
-                premultiply_bgra(r, g, b, alpha)
-            }
-        })
-        .collect();
-    Ok(out)
-}
-
-pub fn render_grid_16(spec: &IconSpec, light_taskbar: bool) -> [u32; 256] {
-    let mut out = [0u32; 256];
-    if let Ok(pixels) = render_rgba(spec, 16, 16, light_taskbar) {
-        out.copy_from_slice(&pixels[..256]);
-    }
-    out
-}
-
 pub fn render_transparent_icon() -> Result<OwnedIcon, u32> {
     unsafe {
-        let width = 16i32;
-        let height = 16i32;
-        let mut bmi: BITMAPINFO = zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..zeroed()
-        };
-
-        let mut bits_ptr: *mut core::ffi::c_void = null_mut();
-        let color_bmp: HBITMAP = CreateDIBSection(
-            null_mut(),
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            null_mut(),
-            0,
-        );
-        if color_bmp.is_null() || bits_ptr.is_null() {
-            return Err(GetLastError().max(1));
-        }
-        let _color_guard = GdiObjGuard(color_bmp);
-        std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, (width * height) as usize);
+        let color = DibSection::new(16, 16)?;
 
         let mask_bits = [0xFFu8; 32];
-        let mask_bmp = CreateBitmap(width, height, 1, 1, mask_bits.as_ptr().cast());
+        let mask_bmp = CreateBitmap(16, 16, 1, 1, mask_bits.as_ptr().cast());
         if mask_bmp.is_null() {
-            return Err(GetLastError().max(1));
+            return Err(last_error());
         }
         let _mask_guard = GdiObjGuard(mask_bmp);
 
@@ -761,78 +531,12 @@ pub fn render_transparent_icon() -> Result<OwnedIcon, u32> {
             xHotspot: 0,
             yHotspot: 0,
             hbmMask: mask_bmp,
-            hbmColor: color_bmp,
+            hbmColor: color.handle(),
         };
         let hicon = CreateIconIndirect(&icon_info);
         if hicon.is_null() {
-            return Err(GetLastError().max(1));
+            return Err(last_error());
         }
-        Ok(OwnedIcon(hicon))
-    }
-}
-
-pub fn render_icon(spec: &IconSpec, light_taskbar: bool) -> Result<OwnedIcon, u32> {
-    unsafe {
-        let width = GetSystemMetrics(SM_CXSMICON).max(16) as usize;
-        let height = GetSystemMetrics(SM_CYSMICON).max(16) as usize;
-        let rendered = render_rgba(spec, width, height, light_taskbar)?;
-
-        let mut bmi: BITMAPINFO = zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            biHeight: -(height as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..zeroed()
-        };
-
-        let mut bits_ptr: *mut core::ffi::c_void = null_mut();
-        let color_bmp: HBITMAP = CreateDIBSection(
-            null_mut(),
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            null_mut(),
-            0,
-        );
-        if color_bmp.is_null() || bits_ptr.is_null() {
-            return Err(GetLastError().max(1));
-        }
-        let _color_guard = GdiObjGuard(color_bmp);
-
-        {
-            let pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), width * height);
-            pixels.copy_from_slice(&rendered);
-        }
-
-        let mask_stride_bytes = width.div_ceil(16) * 2;
-        let mask_bits = vec![0u8; mask_stride_bytes * height];
-        let mask_bmp = CreateBitmap(
-            width as i32,
-            height as i32,
-            1,
-            1,
-            mask_bits.as_ptr().cast(),
-        );
-        if mask_bmp.is_null() {
-            return Err(GetLastError().max(1));
-        }
-        let _mask_guard = GdiObjGuard(mask_bmp);
-
-        let icon_info = ICONINFO {
-            fIcon: 1,
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: mask_bmp,
-            hbmColor: color_bmp,
-        };
-        let hicon = CreateIconIndirect(&icon_info);
-        if hicon.is_null() {
-            return Err(GetLastError().max(1));
-        }
-
         Ok(OwnedIcon(hicon))
     }
 }
@@ -840,197 +544,104 @@ pub fn render_icon(spec: &IconSpec, light_taskbar: bool) -> Result<OwnedIcon, u3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{BatteryReading, ChargeState, ConnectionMode};
     use windows_sys::Win32::System::Threading::{
         GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
     };
 
-    fn is_monochrome_white_premultiplied(px: u32) -> bool {
-        let a = (px >> 24) & 0xFF;
-        let r = (px >> 16) & 0xFF;
-        let g = (px >> 8) & 0xFF;
-        let b = px & 0xFF;
-        r == a && g == a && b == a
+    const W: usize = 64;
+    const H: usize = 28;
+
+    fn status(level: u8, state: ChargeState) -> HeadsetStatus {
+        HeadsetStatus::Connected(BatteryReading {
+            level,
+            state,
+            mode: ConnectionMode::Dongle,
+            raw_state: 0,
+        })
+    }
+
+    fn render(status: &HeadsetStatus, light: bool) -> Vec<u32> {
+        render_widget_bgra(status, W, H, light, false).expect("widget render")
+    }
+
+    /// Whether a nearly opaque pixel matching `pred(r, g, b)` exists in the battery area.
+    fn battery_has(pixels: &[u32], pred: impl Fn(u32, u32, u32) -> bool) -> bool {
+        (0..H).any(|y| {
+            (0..24).any(|x| {
+                let p = pixels[y * W + x];
+                (p >> 24) > 200 && pred((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF)
+            })
+        })
+    }
+
+    fn is_orange(r: u32, g: u32, b: u32) -> bool {
+        r > 200 && g < 150 && b < 60
+    }
+
+    fn is_green(r: u32, g: u32, b: u32) -> bool {
+        g > r + 50 && g > b + 50
     }
 
     #[test]
-    fn renders_monochrome_windows_digits_and_side_charging_bolt_on_16x16_grid() {
-        let dark_40 = render_grid_16(
-            &IconSpec {
-                text: "40".to_string(),
-                tone: IconTone::Normal,
-                charging_bar: false,
-            },
-            false,
-        );
-        // Full-brightness stems must hit pure 0xFFFFFFFF (not dimmed gray blur)
+    fn draws_neutral_bars_and_text_while_discharging() {
+        let pixels = render(&status(100, ChargeState::Discharging), false);
+        assert_eq!(pixels.len(), W * H);
         assert!(
-            dark_40.contains(&0xFFFF_FFFF),
-            "digits must contain full-brightness stems"
+            pixels.iter().all(|&p| (p >> 24) >= 1),
+            "must stay clickable"
         );
-        assert!(
-            dark_40.iter().all(|&p| is_monochrome_white_premultiplied(p)),
-            "dark taskbar digits must stay pure monochrome white"
-        );
-        let has_smooth_edge = dark_40.iter().any(|&p| {
-            let a = (p >> 24) & 0xFF;
-            a > 0 && a < 255
-        });
-        assert!(has_smooth_edge, "expected smooth anti-aliased edge pixels");
-
-        let dark_15 = render_grid_16(
-            &IconSpec {
-                text: "15".to_string(),
-                tone: IconTone::Low,
-                charging_bar: false,
-            },
-            false,
-        );
-        assert!(dark_15.iter().all(|&p| is_monochrome_white_premultiplied(p)));
-
-        let dark_60_chg = render_grid_16(
-            &IconSpec {
-                text: "60".to_string(),
-                tone: IconTone::Charging,
-                charging_bar: true,
-            },
-            false,
-        );
-        assert!(dark_60_chg
-            .iter()
-            .all(|&p| is_monochrome_white_premultiplied(p)));
-        let bolt_bright_rows = (1..15)
-            .filter(|&y| (11..16).any(|x| dark_60_chg[y * 16 + x] == 0xFFFF_FFFF))
-            .count();
-        assert!(
-            bolt_bright_rows >= 8,
-            "charging lightning bolt must be tall and full-brightness (got {bolt_bright_rows} bright rows)"
-        );
-
-        let light_40 = render_grid_16(
-            &IconSpec {
-                text: "40".to_string(),
-                tone: IconTone::Normal,
-                charging_bar: false,
-            },
-            true,
-        );
-        assert!(light_40.contains(&0xFF1F_2328));
-        assert!(light_40.iter().all(|&p| {
-            let r = (p >> 16) & 0xFF;
-            let g = (p >> 8) & 0xFF;
-            let b = p & 0xFF;
-            r <= 0x1F && g <= 0x23 && b <= 0x28
-        }));
+        assert!((6..22).any(|y| (27..W).any(|x| (pixels[y * W + x] >> 24) >= 200)));
+        assert!(!battery_has(&pixels, is_orange));
+        assert!(!battery_has(&pixels, is_green));
     }
 
     #[test]
-    fn renders_valid_icons_for_all_tones_themes_and_label_lengths() {
-        let tones = [
-            IconTone::Normal,
-            IconTone::Charging,
-            IconTone::Low,
-            IconTone::Critical,
-            IconTone::Muted,
-        ];
-        let texts = ["9", "40", "100", "--"];
+    fn distinguishes_charging_from_fully_charged() {
+        for light in [false, true] {
+            let charging = render(&status(60, ChargeState::Charging), light);
+            assert!(battery_has(&charging, is_orange));
+            assert!(!battery_has(&charging, is_green));
 
-        for &light in &[false, true] {
-            for &tone in &tones {
-                for &text in &texts {
-                    let spec = IconSpec {
-                        text: text.to_string(),
-                        tone,
-                        charging_bar: tone == IconTone::Charging,
-                    };
-                    let icon = render_icon(&spec, light).expect("icon rendering should succeed");
-                    assert!(!icon.0.is_null());
-                }
+            let full = render(&status(100, ChargeState::Full), light);
+            assert!(battery_has(&full, is_green));
+            assert!(!battery_has(&full, is_orange));
+        }
+    }
+
+    #[test]
+    fn low_critical_and_offline_look_different_from_normal() {
+        for light in [false, true] {
+            let palettes = [
+                IconTone::Normal,
+                IconTone::Low,
+                IconTone::Critical,
+                IconTone::Full,
+                IconTone::Muted,
+            ]
+            .map(|tone| palette(tone, light).0);
+            for (i, a) in palettes.iter().enumerate() {
+                assert!(palettes[i + 1..].iter().all(|b| a != b));
             }
         }
     }
 
     #[test]
     fn does_not_leak_gdi_or_user_handles_across_repeated_renders() {
-        let warm_spec = IconSpec {
-            text: "40".to_string(),
-            tone: IconTone::Normal,
-            charging_bar: false,
+        let render_all = |level: u8| {
+            render(&status(level, ChargeState::Discharging), false);
+            render(&status(level, ChargeState::Charging), true);
+            drop(render_transparent_icon().expect("spacer icon"));
         };
-        drop(render_icon(&warm_spec, false).expect("warmup render"));
+        render_all(40);
 
         let proc = unsafe { GetCurrentProcess() };
-        let gdi_before = unsafe { GetGuiResources(proc, GR_GDIOBJECTS) };
-        let user_before = unsafe { GetGuiResources(proc, GR_USEROBJECTS) };
-
-        for i in 0..200u8 {
-            let spec = IconSpec {
-                text: (i % 101).to_string(),
-                tone: if i % 2 == 0 {
-                    IconTone::Normal
-                } else {
-                    IconTone::Charging
-                },
-                charging_bar: i % 2 == 1,
-            };
-            let icon = render_icon(&spec, i % 3 == 0).expect("loop render");
-            assert!(!icon.0.is_null());
+        let count = |kind| unsafe { GetGuiResources(proc, kind) };
+        let (gdi, user) = (count(GR_GDIOBJECTS), count(GR_USEROBJECTS));
+        for level in 1..=100 {
+            render_all(level);
         }
-
-        let gdi_after = unsafe { GetGuiResources(proc, GR_GDIOBJECTS) };
-        let user_after = unsafe { GetGuiResources(proc, GR_USEROBJECTS) };
-
-        assert!(
-            gdi_after <= gdi_before + 8,
-            "GDI handles leaked: before={gdi_before}, after={gdi_after}"
-        );
-        assert!(
-            user_after <= user_before + 8,
-            "USER handles leaked: before={user_before}, after={user_after}"
-        );
-    }
-
-    #[test]
-    fn renders_atk_style_discharging_bars_and_charging_orange_bolt_widget() {
-        use crate::protocol::{BatteryReading, ConnectionMode};
-
-        let discharging_100 = HeadsetStatus::Connected(BatteryReading {
-            level: 100,
-            state: ChargeState::Discharging,
-            mode: ConnectionMode::Dongle,
-            raw_state: 0x02,
-        });
-        let pixels_100 = render_widget_bgra(&discharging_100, 66, 28, false, false)
-            .expect("discharging widget render");
-        assert_eq!(pixels_100.len(), 66 * 28);
-        assert!(pixels_100.iter().all(|&p| (p >> 24) >= 1));
-        assert!(pixels_100.iter().any(|&p| (p >> 24) >= 220));
-        let has_text = (6..22).any(|y| (27..63).any(|x| (pixels_100[y * 66 + x] >> 24) >= 200));
-        assert!(has_text, "percentage text missing in widget");
-        let has_orange = pixels_100.iter().any(|&p| {
-            let a = (p >> 24) & 0xFF;
-            let r = (p >> 16) & 0xFF;
-            let b = p & 0xFF;
-            a > 180 && r > 200 && b < 60
-        });
-        assert!(!has_orange, "discharging widget should not draw orange bolt");
-
-        let charging_100 = HeadsetStatus::Connected(BatteryReading {
-            level: 100,
-            state: ChargeState::Charging,
-            mode: ConnectionMode::Wired,
-            raw_state: 0x03,
-        });
-        let pixels_chg = render_widget_bgra(&charging_100, 66, 28, false, false)
-            .expect("charging widget render");
-        let has_orange_bolt = (6..22).any(|y| {
-            (7..21).any(|x| {
-                let p = pixels_chg[y * 66 + x];
-                let a = (p >> 24) & 0xFF;
-                let r = (p >> 16) & 0xFF;
-                let b = p & 0xFF;
-                a > 200 && r > 200 && b < 60
-            })
-        });
-        assert!(has_orange_bolt, "charging widget must draw orange lightning bolt");
+        assert!(count(GR_GDIOBJECTS) <= gdi + 8, "GDI handles leaked");
+        assert!(count(GR_USEROBJECTS) <= user + 8, "USER handles leaked");
     }
 }
