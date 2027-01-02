@@ -27,6 +27,16 @@ pub struct BatteryReading {
     pub raw_state: u8,
 }
 
+impl BatteryReading {
+    /// Over USB-C the firmware keeps reporting the level from when the cable was plugged in until
+    /// the headset is full or unplugged, so the real level is this one or higher.
+    pub fn is_minimum(&self) -> bool {
+        self.mode == ConnectionMode::Wired
+            && self.state == ChargeState::Charging
+            && self.level < 100
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadsetStatus {
     Connected(BatteryReading),
@@ -185,6 +195,23 @@ mod tests {
                 raw_state: 0x09,
             }))
         );
+    }
+
+    #[test]
+    fn only_wired_charging_levels_are_minimums() {
+        let is_minimum =
+            |level: u8, raw_state: u8, mode: ConnectionMode| match parse_battery_response(
+                &[0x55, 0x65, level, raw_state],
+                mode,
+            ) {
+                Some(HeadsetStatus::Connected(reading)) => reading.is_minimum(),
+                other => panic!("unexpected status: {other:?}"),
+            };
+        assert!(is_minimum(30, 0x03, ConnectionMode::Wired));
+        assert!(!is_minimum(100, 0x03, ConnectionMode::Wired));
+        assert!(!is_minimum(30, 0x04, ConnectionMode::Wired));
+        assert!(!is_minimum(30, 0x02, ConnectionMode::Wired));
+        assert!(!is_minimum(30, 0x03, ConnectionMode::Dongle));
     }
 
     #[test]

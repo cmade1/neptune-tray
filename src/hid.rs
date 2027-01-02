@@ -32,7 +32,7 @@ const IO_TIMEOUT_MS: u32 = 1000;
 #[derive(Debug, Clone)]
 pub struct ProbeSnapshot {
     pub mode: ConnectionMode,
-    pub raw_bytes: Option<[u8; 16]>,
+    pub raw_bytes: Option<[u8; REPORT_LEN]>,
     pub status: HeadsetStatus,
 }
 
@@ -406,12 +406,12 @@ fn probe_candidate(candidate: &CandidateDevice) -> ProbeSnapshot {
 
             let slice = &in_buf[..(read_transferred as usize).min(in_buf.len())];
             if let Some(status) = parse_battery_response(slice, candidate.mode) {
-                let mut raw16 = [0u8; 16];
-                let copy_len = slice.len().min(16);
-                raw16[..copy_len].copy_from_slice(&slice[..copy_len]);
+                let mut raw = [0u8; REPORT_LEN];
+                let copy_len = slice.len().min(REPORT_LEN);
+                raw[..copy_len].copy_from_slice(&slice[..copy_len]);
                 return ProbeSnapshot {
                     mode: candidate.mode,
-                    raw_bytes: Some(raw16),
+                    raw_bytes: Some(raw),
                     status,
                 };
             }

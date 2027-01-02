@@ -11,7 +11,7 @@ ATK's web configurator reads battery status from a Chromium tab over WebHID. `ne
 
 ## Features
 
-- **ATK Hub-style taskbar widget:** Renders a compact `64x28` indicator directly to the right of the `^` overflow chevron (`[|||||] 100%`). It shows 1 to 5 bars on battery, amber at `<= 20%`, red at `<= 10%`, an orange bolt while charging, and a solid green battery once fully charged.
+- **ATK Hub-style taskbar widget:** Renders a compact `64x28` indicator directly to the right of the `^` overflow chevron (`[|||||] 100%`). It shows 1 to 5 bars on battery, amber at `<= 20%`, red at `<= 10%`, an orange bolt while charging (`30%+` over USB-C, see [Charging over USB-C](#charging-over-usb-c)), and a solid green battery once fully charged.
 - **Stays in front of the taskbar:** The widget window is owned by the taskbar, so Windows itself keeps it visible when you minimize, restore, or switch apps.
 - **2.4 GHz dongle and USB-C wired support:** Reads both the wireless receiver (`0x373B:0x1262`) and direct USB-C mode (`0x373B:0x1261`), prioritizing wired when both are connected.
 - **Unplug transition smoothing:** Uses fast reconnect retries (`ReconnectHold`) when unplugging USB-C so the 2.4 GHz radio wake-up does not flash offline.
@@ -49,7 +49,11 @@ Communication uses 64-byte input and output reports on vendor-defined collection
 - **Host query (64 bytes):** `55 65 01` followed by `61` zero bytes.
 - **Device response (64 bytes):** `55 65 <level> <state> ...`
   - `byte[2]` (`<level>`): Battery percentage (`1`..=`100`). `0` or `> 100` (such as `0xFF`) means the headset is powered off or out of range while the dongle remains plugged in.
-  - `byte[3]` (`<state>`): `0x02` discharging on battery; `0x00`, `0x01`, or `0x03` charging; `0x04` fully charged (treated as `100%`, matching ATK Web Hub when wired firmware leaves `byte[2]` stale).
+  - `byte[3]` (`<state>`): `0x02` discharging on battery; `0x00`, `0x01`, or `0x03` charging (over USB-C `byte[2]` stays at the level from when the cable was plugged in); `0x04` fully charged (treated as `100%`, matching ATK Web Hub when wired firmware leaves `byte[2]` stale).
+
+### Charging over USB-C
+
+While the headset charges over USB-C, its firmware keeps reporting the battery level from the moment the cable was plugged in. The real level only appears once the headset reports that it is full or is unplugged. ATK's web configurator reads the same value, and the response has no other known battery field. `neptune-tray` therefore shows such a level as a minimum: `30%+` on the widget and "at least 30%" in the tooltip.
 
 ## Install and run
 
@@ -72,16 +76,16 @@ Right-click the taskbar widget to refresh manually, toggle startup, or exit. Lef
 
 ### CLI diagnostic mode
 
-Pass `--once` to probe all connected `0x373B` battery interfaces, print the raw 16-byte response prefix and parsed status, and exit:
+Pass `--once` to probe all connected `0x373B` battery interfaces, print the raw 64-byte response and parsed status, and exit:
 
 ```powershell
 .\target\release\neptune-tray.exe --once
 ```
 
-Example output:
+Example output (raw bytes shortened):
 
 ```text
-Interface Dongle: raw=[55 65 64 02 00 00 00 FF 00 04 00 00 01 03 00 00] -> Connected(BatteryReading { level: 100, state: Discharging, mode: Dongle, raw_state: 2 })
+Interface Dongle: raw=[55 65 64 02 00 00 00 FF 00 04 00 00 01 03 00 00 ...] -> Connected(BatteryReading { level: 100, state: Discharging, mode: Dongle, raw_state: 2 })
 Resolved status: Connected(BatteryReading { level: 100, state: Discharging, mode: Dongle, raw_state: 2 })
 Tray tooltip:    ATK Neptune N9 V2 Ultimate: 100% (2.4G Dongle)
 Icon tone:       Normal

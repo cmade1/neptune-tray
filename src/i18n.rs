@@ -73,9 +73,14 @@ impl Lang {
         match status {
             HeadsetStatus::Connected(reading) => {
                 let level = reading.level;
+                let at_least = if reading.is_minimum() {
+                    self.pick("at least ", "en az ")
+                } else {
+                    ""
+                };
                 let percent = match self {
-                    Self::English => format!("{level}%"),
-                    Self::Turkish => format!("%{level}"),
+                    Self::English => format!("{at_least}{level}%"),
+                    Self::Turkish => format!("{at_least}%{level}"),
                 };
                 let suffix = match reading.state {
                     ChargeState::Charging => self.pick(" - Charging", " - Şarj Oluyor"),
@@ -122,11 +127,11 @@ mod tests {
         let charging = connected(45, ChargeState::Charging, ConnectionMode::Wired);
         assert_eq!(
             Lang::English.status(&charging),
-            "ATK Neptune N9 V2 Ultimate: 45% - Charging (USB-C)"
+            "ATK Neptune N9 V2 Ultimate: at least 45% - Charging (USB-C)"
         );
         assert_eq!(
             Lang::Turkish.status(&charging),
-            "ATK Neptune N9 V2 Ultimate: %45 - Şarj Oluyor (USB-C)"
+            "ATK Neptune N9 V2 Ultimate: en az %45 - Şarj Oluyor (USB-C)"
         );
         assert_eq!(
             Lang::English.status(&HeadsetStatus::Offline(ConnectionMode::Dongle)),
@@ -147,8 +152,10 @@ mod tests {
                     ChargeState::Full,
                     ChargeState::Discharging,
                 ] {
-                    let text = lang.status(&connected(100, state, mode));
-                    assert!(text.encode_utf16().count() < 128);
+                    for level in [99, 100] {
+                        let text = lang.status(&connected(level, state, mode));
+                        assert!(text.encode_utf16().count() < 128);
+                    }
                 }
             }
             assert!(lang.low_battery_title().encode_utf16().count() < 64);

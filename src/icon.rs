@@ -471,9 +471,10 @@ pub fn render_widget_bgra(
     }
 
     // Crisp native Windows 11 Segoe UI Semibold percentage text matching the taskbar clock height
-    let label = match level_opt {
-        Some(lvl) => format!("{lvl}%"),
-        None => "--".to_string(),
+    let label = match status {
+        HeadsetStatus::Connected(r) if r.is_minimum() => format!("{}%+", r.level),
+        HeadsetStatus::Connected(r) => format!("{}%", r.level),
+        HeadsetStatus::Offline(_) | HeadsetStatus::Disconnected => "--".to_string(),
     };
     let font_px = (12.5 * scale).round().max(10.0) as i32;
     let work_w = (width * 2).max(128);
@@ -606,6 +607,28 @@ mod tests {
             let full = render(&status(100, ChargeState::Full), light);
             assert!(battery_has(&full, is_green));
             assert!(!battery_has(&full, is_orange));
+        }
+    }
+
+    #[test]
+    fn marks_wired_charging_level_as_minimum_without_clipping() {
+        let charging = |mode| {
+            HeadsetStatus::Connected(BatteryReading {
+                level: 88,
+                state: ChargeState::Charging,
+                mode,
+                raw_state: 3,
+            })
+        };
+        // The same widget at 100%, 125%, 150% and 200% display scaling.
+        for (w, h) in [(64, 28), (80, 35), (96, 42), (128, 56)] {
+            let draw = |mode| render_widget_bgra(&charging(mode), w, h, false, false).unwrap();
+            let wired = draw(ConnectionMode::Wired);
+            assert_ne!(wired, draw(ConnectionMode::Dongle));
+            assert!(
+                (0..h).all(|y| wired[y * w + w - 1] >> 24 <= 1),
+                "label clipped at {w}x{h}"
+            );
         }
     }
 
